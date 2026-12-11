@@ -126,14 +126,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let hostingController = NSHostingController(
-            rootView: SettingsView().environmentObject(runnerManager)
-        )
+        // Toolbar-style tabs, like the standard macOS Settings window.
+        let tabViewController = NSTabViewController()
+        tabViewController.tabStyle = .toolbar
+        tabViewController.addTabViewItem(settingsTab(
+            "General", systemImage: "gearshape", view: GeneralSettingsView()
+        ))
+        tabViewController.addTabViewItem(settingsTab(
+            "GitHub", systemImage: "lock.shield", view: GitHubSettingsView()
+        ))
+        tabViewController.addTabViewItem(settingsTab(
+            "About", systemImage: "info.circle", view: AboutSettingsView()
+        ))
 
-        let window = NSWindow(contentViewController: hostingController)
-        window.title = "Mac Runner Settings"
+        let window = NSWindow(contentViewController: tabViewController)
         window.styleMask = [.titled, .closable]
-        window.setContentSize(NSSize(width: 400, height: 420))
+        window.toolbarStyle = .preference
+        window.setContentSize(settingsTabContentSize)
         window.center()
         window.isReleasedWhenClosed = false
         window.makeKeyAndOrderFront(nil)
@@ -152,6 +161,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.restoreAccessoryPolicyIfNoWindows()
             }
         }
+    }
+
+    private func settingsTab<Content: View>(
+        _ label: String, systemImage: String, view: Content
+    ) -> NSTabViewItem {
+        let item = NSTabViewItem(viewController: NSHostingController(
+            rootView: view.environmentObject(runnerManager)
+        ))
+        item.label = label
+        item.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: label)
+        return item
     }
 
     @objc func handleOpenRunnerLogs(_ notification: Notification) {

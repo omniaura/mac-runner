@@ -521,11 +521,11 @@ struct RunnerRow: View {
     }
 }
 
-struct SettingsView: View {
+/// The content size shared by every settings tab, so switching tabs keeps the window still.
+let settingsTabContentSize = CGSize(width: 460, height: 520)
+
+struct GeneralSettingsView: View {
     @EnvironmentObject var runnerManager: RunnerManager
-    @State private var isAuthenticated = false
-    @State private var authStatusText = "Checking..."
-    @State private var isLoggingIn = false
     private let openFileLimitFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
@@ -535,264 +535,214 @@ struct SettingsView: View {
     }()
 
     var body: some View {
-        TabView {
-            // General Tab
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("General")
-                        .font(.headline)
-
-                    Toggle("Launch at Login", isOn: Binding(
-                        get: { runnerManager.currentSettings.startOnLogin },
-                        set: { newValue in
-                            var settings = runnerManager.currentSettings
-                            settings.startOnLogin = newValue
-                            runnerManager.updateSettings(settings)
-                        }
-                    ))
-
-                    Text("When enabled, Mac Runner starts automatically when you log in and restarts any runners that were previously running.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Toggle("Check for Updates Automatically", isOn: Binding(
-                        get: { runnerManager.currentSettings.autoCheckForUpdates },
-                        set: { newValue in
-                            var settings = runnerManager.currentSettings
-                            settings.autoCheckForUpdates = newValue
-                            runnerManager.updateSettings(settings)
-                        }
-                    ))
-
-                    Text("Checks the latest GitHub release on launch, then uses a 24-hour backoff with a 5-minute response cache for manual refreshes.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Toggle("Auto-Restart on Crash", isOn: Binding(
-                        get: { runnerManager.currentSettings.autoRestartEnabled },
-                        set: { newValue in
-                            var settings = runnerManager.currentSettings
-                            settings.autoRestartEnabled = newValue
-                            runnerManager.updateSettings(settings)
-                        }
-                    ))
-
-                    HStack {
-                        Text("Max retries in 10 minutes")
-                        Spacer()
-                        // A hidden label would hide the value, so show it alongside.
-                        Text("\(runnerManager.currentSettings.autoRestartMaxRetries)")
-                            .monospacedDigit()
-                            .foregroundColor(.secondary)
-                        Stepper(
-                            value: Binding(
-                                get: { runnerManager.currentSettings.autoRestartMaxRetries },
-                                set: { newValue in
-                                    var settings = runnerManager.currentSettings
-                                    settings.autoRestartMaxRetries = max(1, newValue)
-                                    runnerManager.updateSettings(settings)
-                                }
-                            ),
-                            in: 1...20
-                        ) {
-                            EmptyView()
-                        }
-                        .labelsHidden()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { runnerManager.currentSettings.startOnLogin },
+                    set: { newValue in
+                        var settings = runnerManager.currentSettings
+                        settings.startOnLogin = newValue
+                        runnerManager.updateSettings(settings)
                     }
+                ))
 
-                    Text("Crash recovery uses exponential backoff (5s, 10s, 20s, capped at 60s).")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                Text("When enabled, Mac Runner starts automatically when you log in and restarts any runners that were previously running.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
-                    Toggle("Clean CI Data When Disk Space Is Low", isOn: Binding(
-                        get: { runnerManager.currentSettings.automaticDiskCleanupEnabled },
-                        set: { newValue in
-                            var settings = runnerManager.currentSettings
-                            settings.automaticDiskCleanupEnabled = newValue
-                            runnerManager.updateSettings(settings)
-                        }
-                    ))
-
-                    HStack {
-                        Text("Minimum free disk space")
-                        Spacer()
-                        // A hidden label would hide the value, so show it alongside.
-                        Text("\(runnerManager.currentSettings.minimumFreeDiskSpaceGB) GB")
-                            .monospacedDigit()
-                            .foregroundColor(.secondary)
-                        Stepper(
-                            value: Binding(
-                                get: { runnerManager.currentSettings.minimumFreeDiskSpaceGB },
-                                set: { newValue in
-                                    var settings = runnerManager.currentSettings
-                                    settings.minimumFreeDiskSpaceGB = max(1, newValue)
-                                    runnerManager.updateSettings(settings)
-                                }
-                            ),
-                            in: 10...500,
-                            step: 10
-                        ) {
-                            EmptyView()
-                        }
-                        .labelsHidden()
+                Toggle("Check for Updates Automatically", isOn: Binding(
+                    get: { runnerManager.currentSettings.autoCheckForUpdates },
+                    set: { newValue in
+                        var settings = runnerManager.currentSettings
+                        settings.autoCheckForUpdates = newValue
+                        runnerManager.updateSettings(settings)
                     }
+                ))
 
-                    Text("At most once per hour, removes stopped-runner workspaces and known CI caches. Active runner data is always preserved.")
-                        .font(.caption)
+                Text("Checks the latest GitHub release on launch, then uses a 24-hour backoff with a 5-minute response cache for manual refreshes.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Toggle("Auto-Restart on Crash", isOn: Binding(
+                    get: { runnerManager.currentSettings.autoRestartEnabled },
+                    set: { newValue in
+                        var settings = runnerManager.currentSettings
+                        settings.autoRestartEnabled = newValue
+                        runnerManager.updateSettings(settings)
+                    }
+                ))
+
+                HStack {
+                    Text("Max retries in 10 minutes")
+                    Spacer()
+                    // A hidden label would hide the value, so show it alongside.
+                    Text("\(runnerManager.currentSettings.autoRestartMaxRetries)")
+                        .monospacedDigit()
                         .foregroundColor(.secondary)
-
-                    AutoPauseSettingsSection()
-
-                    ResourceAlertSettingsSection()
-
-                    Toggle("Job Notifications", isOn: Binding(
-                        get: { runnerManager.currentSettings.notificationsEnabled },
-                        set: { newValue in
-                            var settings = runnerManager.currentSettings
-                            settings.notificationsEnabled = newValue
-                            runnerManager.updateSettings(settings)
-                        }
-                    ))
-
-                    Text("Show native macOS notifications when a runner starts a job and when that job completes. Clicking a notification opens the GitHub Actions run.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Default Open Files Limit")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-
-                        TextField("Open files limit", value: Binding(
-                            get: { runnerManager.currentSettings.openFileLimit },
+                    Stepper(
+                        value: Binding(
+                            get: { runnerManager.currentSettings.autoRestartMaxRetries },
                             set: { newValue in
                                 var settings = runnerManager.currentSettings
-                                settings.openFileLimit = max(1, newValue)
+                                settings.autoRestartMaxRetries = max(1, newValue)
                                 runnerManager.updateSettings(settings)
                             }
-                        ), formatter: openFileLimitFormatter)
-                        .textFieldStyle(.roundedBorder)
-
-                        Text("Applied to runners by default across non-isolated, dedicated-user, and container modes unless a runner overrides it.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        ),
+                        in: 1...20
+                    ) {
+                        EmptyView()
                     }
+                    .labelsHidden()
+                }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Extra CI Tools")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+                Text("Crash recovery uses exponential backoff (5s, 10s, 20s, capped at 60s).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
-                        TextField("jq, pnpm, ...", text: Binding(
-                            get: { runnerManager.currentSettings.tools.extraPackages.joined(separator: ", ") },
+                Toggle("Clean CI Data When Disk Space Is Low", isOn: Binding(
+                    get: { runnerManager.currentSettings.automaticDiskCleanupEnabled },
+                    set: { newValue in
+                        var settings = runnerManager.currentSettings
+                        settings.automaticDiskCleanupEnabled = newValue
+                        runnerManager.updateSettings(settings)
+                    }
+                ))
+
+                HStack {
+                    Text("Minimum free disk space")
+                    Spacer()
+                    // A hidden label would hide the value, so show it alongside.
+                    Text("\(runnerManager.currentSettings.minimumFreeDiskSpaceGB) GB")
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                    Stepper(
+                        value: Binding(
+                            get: { runnerManager.currentSettings.minimumFreeDiskSpaceGB },
                             set: { newValue in
                                 var settings = runnerManager.currentSettings
-                                settings.tools = ToolProvisioningSettings(
-                                    extraPackages: newValue
-                                        .components(separatedBy: ",")
-                                        .map {
-                                            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        }
-                                )
+                                settings.minimumFreeDiskSpaceGB = max(1, newValue)
                                 runnerManager.updateSettings(settings)
                             }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-
-                        Text("New runners always provision gh, detect common language toolchains from repo metadata, and install any extra Homebrew packages listed here.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        ),
+                        in: 10...500,
+                        step: 10
+                    ) {
+                        EmptyView()
                     }
+                    .labelsHidden()
                 }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .tabItem { Label("General", systemImage: "gear") }
 
-            // GitHub Tab
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("GitHub Authentication")
-                        .font(.headline)
+                Text("At most once per hour, removes stopped-runner workspaces and known CI caches. Active runner data is always preserved.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
-                    HStack {
-                        Circle()
-                            .fill(isAuthenticated ? Color.green : Color.red)
-                            .frame(width: 10, height: 10)
-                        Text(isAuthenticated ? "Authenticated" : "Not authenticated")
+                AutoPauseSettingsSection()
+
+                ResourceAlertSettingsSection()
+
+                Toggle("Job Notifications", isOn: Binding(
+                    get: { runnerManager.currentSettings.notificationsEnabled },
+                    set: { newValue in
+                        var settings = runnerManager.currentSettings
+                        settings.notificationsEnabled = newValue
+                        runnerManager.updateSettings(settings)
                     }
+                ))
 
-                    Text(authStatusText)
+                Text("Show native macOS notifications when a runner starts a job and when that job completes. Clicking a notification opens the GitHub Actions run.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Default Open Files Limit")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+
+                    TextField("Open files limit", value: Binding(
+                        get: { runnerManager.currentSettings.openFileLimit },
+                        set: { newValue in
+                            var settings = runnerManager.currentSettings
+                            settings.openFileLimit = max(1, newValue)
+                            runnerManager.updateSettings(settings)
+                        }
+                    ), formatter: openFileLimitFormatter)
+                    .textFieldStyle(.roundedBorder)
+
+                    Text("Applied to runners by default across non-isolated, dedicated-user, and container modes unless a runner overrides it.")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                        .textSelection(.enabled)
-
-                    if !isAuthenticated {
-                        Button(action: {
-                            Task { await login() }
-                        }) {
-                            Label("Sign in with GitHub", systemImage: "person.badge.key")
-                        }
-                        .disabled(isLoggingIn)
-                    }
                 }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .tabItem { Label("GitHub", systemImage: "lock.shield") }
 
-            // About Tab
-            GeometryReader { proxy in
-                ScrollView {
-                    VStack(spacing: 12) {
-                        Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Extra CI Tools")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
 
-                        Image(systemName: "figure.run")
-                            .font(.system(size: 48))
-                            .foregroundColor(.accentColor)
-
-                        Text("Mac Runner")
-                            .font(.title2)
-                            .bold()
-
-                        Text("Version \(CLIHandler.version)")
-                            .foregroundColor(.secondary)
-
-                        if let update = runnerManager.availableUpdate {
-                            Text("Update available: \(update.latestVersion)")
-                                .font(.caption)
-                                .foregroundColor(.accentColor)
-                        } else {
-                            Text(runnerManager.updateStatusMessage)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .multilineTextAlignment(.center)
+                    TextField("jq, pnpm, ...", text: Binding(
+                        get: { runnerManager.currentSettings.tools.extraPackages.joined(separator: ", ") },
+                        set: { newValue in
+                            var settings = runnerManager.currentSettings
+                            settings.tools = ToolProvisioningSettings(
+                                extraPackages: newValue
+                                    .components(separatedBy: ",")
+                                    .map {
+                                        $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                            )
+                            runnerManager.updateSettings(settings)
                         }
+                    ))
+                    .textFieldStyle(.roundedBorder)
 
-                        Button(action: {
-                            Task {
-                                await runnerManager.checkForUpdates(force: true)
-                            }
-                        }) {
-                            Label("Check for Updates", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(runnerManager.isCheckingForUpdates)
-
-                        Text("GitHub Actions self-hosted runner manager for macOS")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-
-                        Spacer(minLength: 0)
-                    }
-                    .padding()
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: proxy.size.height)
+                    Text("New runners always provision gh, detect common language toolchains from repo metadata, and install any extra Homebrew packages listed here.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
-            .tabItem { Label("About", systemImage: "info.circle") }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 400, minHeight: 420)
+        .frame(width: settingsTabContentSize.width, height: settingsTabContentSize.height)
+    }
+}
+
+struct GitHubSettingsView: View {
+    @EnvironmentObject var runnerManager: RunnerManager
+    @State private var isAuthenticated = false
+    @State private var authStatusText = "Checking..."
+    @State private var isLoggingIn = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("GitHub Authentication")
+                    .font(.headline)
+
+                HStack {
+                    Circle()
+                        .fill(isAuthenticated ? Color.green : Color.red)
+                        .frame(width: 10, height: 10)
+                    Text(isAuthenticated ? "Authenticated" : "Not authenticated")
+                }
+
+                Text(authStatusText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+
+                if !isAuthenticated {
+                    Button(action: {
+                        Task { await login() }
+                    }) {
+                        Label("Sign in with GitHub", systemImage: "person.badge.key")
+                    }
+                    .disabled(isLoggingIn)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(width: settingsTabContentSize.width, height: settingsTabContentSize.height)
         .task {
             await checkAuth()
         }
@@ -809,6 +759,63 @@ struct SettingsView: View {
         defer { isLoggingIn = false }
         try? await GHCLIService.shared.openLogin()
         await checkAuth()
+    }
+}
+
+
+struct AboutSettingsView: View {
+    @EnvironmentObject var runnerManager: RunnerManager
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 12) {
+                    Spacer(minLength: 0)
+
+                    Image(systemName: "figure.run")
+                        .font(.system(size: 48))
+                        .foregroundColor(.accentColor)
+
+                    Text("Mac Runner")
+                        .font(.title2)
+                        .bold()
+
+                    Text("Version \(CLIHandler.version)")
+                        .foregroundColor(.secondary)
+
+                    if let update = runnerManager.availableUpdate {
+                        Text("Update available: \(update.latestVersion)")
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
+                    } else {
+                        Text(runnerManager.updateStatusMessage)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Button(action: {
+                        Task {
+                            await runnerManager.checkForUpdates(force: true)
+                        }
+                    }) {
+                        Label("Check for Updates", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(runnerManager.isCheckingForUpdates)
+
+                    Text("GitHub Actions self-hosted runner manager for macOS")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: proxy.size.height)
+            }
+        }
+        .frame(width: settingsTabContentSize.width, height: settingsTabContentSize.height)
     }
 }
 
