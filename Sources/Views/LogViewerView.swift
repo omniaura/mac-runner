@@ -177,7 +177,6 @@ struct LogViewerView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .frame(minWidth: 640, minHeight: 360)
         .onAppear(perform: model.start)
         .onDisappear(perform: model.stop)
     }

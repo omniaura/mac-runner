@@ -171,7 +171,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard let manager, let current = manager.runners.first(where: { $0.id == id }) else { return nil }
             return manager.logPath(for: current, source: source)
         }
-        let window = NSWindow(contentViewController: NSHostingController(rootView: LogViewerView(model: model)))
+        let window = NSWindow(contentViewController: NSHostingController(rootView: LogViewerView(model: model).frame(minWidth: 640, minHeight: 360)))
         window.title = "\(runner.name) — Logs"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.setContentSize(NSSize(width: 860, height: 520))
