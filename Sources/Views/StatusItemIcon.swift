@@ -76,8 +76,27 @@ final class StatusItemIconAnimator {
     }
 
     private func setImage(_ symbolName: String) {
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Mac Runner")
-        image?.isTemplate = true
-        button?.image = image
+        button?.image = Self.paddedImage(symbolName)
+    }
+
+    /// Every icon symbol shares this canvas, so swapping symbols never resizes the
+    /// status item button (which would nudge the popover anchored to it).
+    static let canvasSize = NSSize(width: 18, height: 18)
+
+    /// Draws `symbolName` centered on the shared `canvasSize` canvas.
+    static func paddedImage(_ symbolName: String) -> NSImage? {
+        guard let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Mac Runner") else { return nil }
+        let canvas = canvasSize
+        let image = NSImage(size: canvas, flipped: false) { _ in
+            let origin = NSPoint(
+                x: ((canvas.width - symbol.size.width) / 2).rounded(),
+                y: ((canvas.height - symbol.size.height) / 2).rounded()
+            )
+            symbol.draw(in: NSRect(origin: origin, size: symbol.size))
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Mac Runner"
+        return image
     }
 }
