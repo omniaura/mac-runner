@@ -185,25 +185,28 @@ struct LogViewerView: View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(model.visibleLines.enumerated()), id: \.offset) { _, line in
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(model.visibleLines.enumerated()), id: \.offset) { _, line in
+                                Text(line.isEmpty ? " " : line)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
+                        .padding(8)
+                        // Outside the padding, so scrolling to it shows the leading and bottom margins.
                         Color.clear.frame(height: 1).id(bottomID)
                     }
-                    .padding(8)
                     // A two-axis ScrollView centers smaller content; pin it top-leading.
                     .frame(minWidth: geometry.size.width, minHeight: geometry.size.height, alignment: .topLeading)
                 }
-                .onAppear { proxy.scrollTo(bottomID, anchor: .bottom) }
+                .onAppear { proxy.scrollTo(bottomID, anchor: .bottomLeading) }
                 .onChange(of: model.lines.count) {
-                    if model.follow { proxy.scrollTo(bottomID, anchor: .bottom) }
+                    if model.follow { proxy.scrollTo(bottomID, anchor: .bottomLeading) }
                 }
                 .onChange(of: model.query) {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+                    proxy.scrollTo(bottomID, anchor: .bottomLeading)
                 }
             }
         }
