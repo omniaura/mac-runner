@@ -522,7 +522,9 @@ struct RunnerRow: View {
 }
 
 /// The content size shared by every settings tab, so switching tabs keeps the window still.
+/// The window opens at this size; its height can be resized down to `settingsTabMinHeight`.
 let settingsTabContentSize = CGSize(width: 460, height: 520)
+let settingsTabMinHeight: CGFloat = 300
 
 struct GeneralSettingsView: View {
     @EnvironmentObject var runnerManager: RunnerManager
@@ -702,7 +704,8 @@ struct GeneralSettingsView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: settingsTabContentSize.width, height: settingsTabContentSize.height)
+        .frame(width: settingsTabContentSize.width)
+        .frame(minHeight: settingsTabMinHeight, idealHeight: settingsTabContentSize.height, maxHeight: .infinity)
     }
 }
 
@@ -742,7 +745,8 @@ struct GitHubSettingsView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: settingsTabContentSize.width, height: settingsTabContentSize.height)
+        .frame(width: settingsTabContentSize.width)
+        .frame(minHeight: settingsTabMinHeight, idealHeight: settingsTabContentSize.height, maxHeight: .infinity)
         .task {
             await checkAuth()
         }
@@ -815,7 +819,8 @@ struct AboutSettingsView: View {
                 .frame(minHeight: proxy.size.height)
             }
         }
-        .frame(width: settingsTabContentSize.width, height: settingsTabContentSize.height)
+        .frame(width: settingsTabContentSize.width)
+        .frame(minHeight: settingsTabMinHeight, idealHeight: settingsTabContentSize.height, maxHeight: .infinity)
     }
 }
 

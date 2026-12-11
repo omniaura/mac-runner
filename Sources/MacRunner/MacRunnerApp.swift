@@ -140,9 +140,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ))
 
         let window = NSWindow(contentViewController: tabViewController)
-        window.styleMask = [.titled, .closable]
+        window.styleMask = [.titled, .closable, .resizable]
         window.toolbarStyle = .preference
         window.setContentSize(settingsTabContentSize)
+        window.contentMinSize = NSSize(width: settingsTabContentSize.width, height: settingsTabMinHeight)
+        window.contentMaxSize = NSSize(width: settingsTabContentSize.width, height: .greatestFiniteMagnitude)
         window.center()
         window.isReleasedWhenClosed = false
         window.makeKeyAndOrderFront(nil)
@@ -166,9 +168,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func settingsTab<Content: View>(
         _ label: String, systemImage: String, view: Content
     ) -> NSTabViewItem {
-        let item = NSTabViewItem(viewController: NSHostingController(
-            rootView: view.environmentObject(runnerManager)
-        ))
+        let controller = NSHostingController(rootView: view.environmentObject(runnerManager))
+        // Report only a minimum, so switching tabs keeps the height the user chose.
+        controller.sizingOptions = [.minSize]
+        // The tab controller shows the selected tab's title as the window title.
+        controller.title = label
+        let item = NSTabViewItem(viewController: controller)
         item.label = label
         item.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: label)
         return item
