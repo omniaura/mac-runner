@@ -1498,6 +1498,9 @@ enum CLIHandler {
             exitCode = 1
             return
         }
+        // Scrub SIDECAR_TOKEN from the process environment immediately after reading it
+        // so spawned child subprocesses cannot inherit the bearer secret.
+        _ = unsetenv("SIDECAR_TOKEN")
 
         let config = SidecarConfiguration(
             port: command.port,

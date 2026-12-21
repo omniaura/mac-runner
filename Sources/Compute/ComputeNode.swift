@@ -227,11 +227,21 @@ struct LeaseReceiptPayload: Codable, Sendable, Equatable {
         issuedAt = try c.decode(Date.self, forKey: .issuedAt)
     }
 
+    /// Explicit cryptographic domain separator preventing cross-protocol signature replay
+    /// between `AttestationReport` (raw JSON) and `LeaseReceipt` payloads.
+    static let signingDomainPrefix = "mac-runner:lease-receipt:v2\n"
+
     func canonicalJSONData() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         return try encoder.encode(self)
+    }
+
+    func domainSeparatedSigningData() throws -> Data {
+        var data = Data(Self.signingDomainPrefix.utf8)
+        data.append(try canonicalJSONData())
+        return data
     }
 }
 
@@ -244,8 +254,10 @@ struct LeaseReceipt: Codable, Sendable, Equatable {
     var signatureBase64: String
 
     static func verify(_ receipt: LeaseReceipt) -> Bool {
-        guard receipt.signatureAlgorithm == AttestationReport.defaultSignatureAlgorithm,
-              let data = try? receipt.payload.canonicalJSONData() else {
+        guard receipt.payload.schemaVersion >= 1,
+              receipt.payload.schemaVersion <= LeaseReceiptPayload.currentSchemaVersion,
+              receipt.signatureAlgorithm == AttestationReport.defaultSignatureAlgorithm,
+              let data = try? receipt.payload.domainSeparatedSigningData() else {
             return false
         }
         guard HardwareAttestationService.verifySignature(
@@ -290,6 +302,9 @@ actor LeaseManager {
 
     private var leases: [UUID: ComputeLease] = [:]
     private var inFlightLeaseIDs: Set<UUID> = []
+    /// Number of VM hardware slots synchronously reserved by in-flight `requestLease` calls
+    /// before they reach `vmManager.startVM`, preventing actor reentrancy races past the 2-VM cap.
+    private var reservedInFlightSlots: Int = 0
     /// Rejected leases whose VM teardown failed and must be retried automatically by enforcement.
     private var pendingCleanupVMIDs: [UUID: UUID] = [:]
     private var lastProtectionSnapshot: HostProtectionSnapshot
@@ -353,7 +368,7 @@ actor LeaseManager {
         var reasons = snapshot.activeProtectionReasons()
 
         let available = await vmManager.availableSlotCount()
-        if available <= 0 {
+        if available - reservedInFlightSlots <= 0 {
             reasons.append(.noAvailableVMSlots)
         }
 
@@ -493,6 +508,37 @@ actor LeaseManager {
             return (rejected, receipt)
         }
 
+        // Synchronously reserve a slot after `evaluateAdmission` returns and re-verify
+        // capacity against BOTH vmManager's available slots AND LeaseManager's own synchronous
+        // (activeLeases + reservedInFlightSlots) count so concurrent `requestLease` tasks
+        // can never race past the 2-VM cap across `await` suspension points.
+        let summaryBeforeReserve = await vmManager.slotSummary()
+        let remainingAfterReservations = summaryBeforeReserve.availableSlots - reservedInFlightSlots
+        let localCommittedSlots = activeLeases().count + reservedInFlightSlots
+        guard remainingAfterReservations > 0 && localCommittedSlots < summaryBeforeReserve.maxSlots else {
+            let rejected = ComputeLease(
+                leaseID: request.leaseID,
+                tenantID: request.tenantID,
+                workloadType: request.workloadType,
+                vmID: nil,
+                vmName: request.vmProfile.name,
+                status: .rejected,
+                admittedAt: snapshot.now,
+                expiresAt: snapshot.now,
+                completedAt: snapshot.now,
+                terminationReason: LeaseRejectionReason.noAvailableVMSlots.rawValue,
+                rejectionReasons: [.noAvailableVMSlots]
+            )
+            leases[rejected.leaseID] = rejected
+            let receipt = try signReceipt(for: rejected, issuedAt: snapshot.now)
+            return (rejected, receipt)
+        }
+
+        reservedInFlightSlots += 1
+        defer {
+            reservedInFlightSlots = max(0, reservedInFlightSlots - 1)
+        }
+
         // Provision & boot ephemeral macOS VM; destroy provisional VM if startup fails.
         var createdVMID: UUID?
         let vm: VMInstance
@@ -512,6 +558,12 @@ actor LeaseManager {
             if let retainedVMID {
                 pendingCleanupVMIDs[request.leaseID] = retainedVMID
             }
+            let rejectionReason: LeaseRejectionReason
+            if case MacOSVMError.slotLimitReached = error {
+                rejectionReason = .noAvailableVMSlots
+            } else {
+                rejectionReason = .vmProvisioningFailed
+            }
             let failed = ComputeLease(
                 leaseID: request.leaseID,
                 tenantID: request.tenantID,
@@ -523,16 +575,20 @@ actor LeaseManager {
                 expiresAt: snapshot.now,
                 completedAt: retainedVMID == nil ? snapshot.now : nil,
                 terminationReason: error.localizedDescription,
-                rejectionReasons: [.vmProvisioningFailed]
+                rejectionReasons: [rejectionReason]
             )
             leases[failed.leaseID] = failed
             let receipt = try signReceipt(for: failed, issuedAt: snapshot.now)
             return (failed, receipt)
         }
 
-        // Re-check latest host protections after async VM boot suspension so a concurrent
-        // pause/battery/disk event cannot be bypassed by an in-flight boot.
-        let postBootReasons = lastProtectionSnapshot.activeProtectionReasons()
+        // Re-check latest host protections AND runtime anti-tamper (P_TRACED) after async VM
+        // boot suspension so neither a concurrent pause/battery/disk event NOR a debugger
+        // attached mid-boot can bypass Tier 2 enforcement.
+        var postBootReasons = lastProtectionSnapshot.activeProtectionReasons()
+        if securityTier >= .tier2Confidential && !allowUnverifiedLocalDev && antiTamper.isDebuggerAttached() {
+            postBootReasons.append(.antiTamperDebuggerDetected)
+        }
         if !postBootReasons.isEmpty {
             var retainedVMID: UUID? = nil
             do {
@@ -723,7 +779,7 @@ actor LeaseManager {
             issuedAt: issuedAt
         )
 
-        let data = try payload.canonicalJSONData()
+        let data = try payload.domainSeparatedSigningData()
         let sig = try attestationService.sign(data: data)
 
         return LeaseReceipt(

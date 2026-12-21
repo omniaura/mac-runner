@@ -36,21 +36,19 @@ struct AntiTamperGuard: AntiTamperChecking, Sendable {
 
     init() {}
 
-    /// Detects whether the current process is running inside `xctest` / SwiftPM test runner.
+    /// Detects whether the current process is genuinely executing inside `xctest` / SwiftPM test runner.
+    /// Deliberately ignores attacker-controllable environment variables (such as `XCTestBundlePath`)
+    /// so a hostile host operator cannot bypass `PT_DENY_ATTACH` by exporting XCTest env vars.
     static func isRunningUnderTests(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         processName: String = ProcessInfo.processInfo.processName
     ) -> Bool {
-        if environment["XCTestConfigurationFilePath"] != nil ||
-            environment["XCTestBundlePath"] != nil ||
-            environment["XCTestSessionIdentifier"] != nil {
-            return true
+        _ = environment
+        guard NSClassFromString("XCTestCase") != nil else {
+            return false
         }
         let lower = processName.lowercased()
-        if lower.contains("xctest") || lower.contains("swiftpm-testing-helper") {
-            return true
-        }
-        return NSClassFromString("XCTestCase") != nil
+        return lower.contains("xctest") || lower.contains("swiftpm-testing-helper") || NSClassFromString("XCTestObservationCenter") != nil
     }
 
     /// Queries the Darwin kernel via `sysctl` (`CTL_KERN / KERN_PROC / KERN_PROC_PID`)
@@ -68,10 +66,10 @@ struct AntiTamperGuard: AntiTamperChecking, Sendable {
         let result = mib.withUnsafeMutableBufferPointer { mibPtr -> Int32 in
             sysctl(mibPtr.baseAddress, UInt32(mibPtr.count), &info, &size, nil, 0)
         }
-        guard result == 0, size > 0 else {
-            // Fail-safe: if sysctl fails unexpectedly, do not falsely claim traced here;
-            // callers combine this with SIP/Hardened Runtime/signature checks.
-            return false
+        guard result == 0, size >= MemoryLayout<kinfo_proc>.size else {
+            // Fail-closed: if kernel process inspection fails unexpectedly on our own PID,
+            // treat the environment as tampered rather than silently claiming clean.
+            return true
         }
         return (info.kp_proc.p_flag & P_TRACED) != 0
     }

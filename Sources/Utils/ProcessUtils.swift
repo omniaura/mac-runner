@@ -15,13 +15,15 @@ enum ProcessUtils {
         let pgrep = Process()
         pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         pgrep.arguments = ["-P", String(pid)]
+        pgrep.environment = ProcessExecutor.minimalSystemEnvironment
         let pipe = Pipe()
         pgrep.standardOutput = pipe
         pgrep.standardError = FileHandle.nullDevice
         try? pgrep.run()
+        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
         pgrep.waitUntilExit()
 
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let output = String(data: outputData, encoding: .utf8) ?? ""
         let children = output.split(separator: "\n").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
 
         // Recurse into each child

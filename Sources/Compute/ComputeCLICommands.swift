@@ -447,9 +447,11 @@ struct SidecarCommand: Equatable {
             }
         }
 
-        guard let token = environment["SIDECAR_TOKEN"],
-              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let token = environment["SIDECAR_TOKEN"] else {
             return .failure(.message("SIDECAR_TOKEN environment variable is required and must be non-empty"))
+        }
+        if let tokenError = SidecarAuth.validateToken(token) {
+            return .failure(.message(tokenError.localizedDescription))
         }
         cmd.token = token
 

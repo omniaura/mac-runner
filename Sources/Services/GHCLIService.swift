@@ -107,6 +107,7 @@ final class GHCLIService: Sendable {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: self.ghPath)
                 process.arguments = arguments
+                process.environment = ProcessExecutor.scrubbedEnvironment()
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()
@@ -180,6 +181,7 @@ final class GHCLIService: Sendable {
             "-s", GitHubAuthRecovery.adminOrgScope,
             "--clipboard"
         ]
+        process.environment = ProcessExecutor.scrubbedEnvironment()
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()

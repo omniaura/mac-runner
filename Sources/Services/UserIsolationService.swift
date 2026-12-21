@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum IsolationError: LocalizedError {
@@ -27,12 +28,28 @@ class UserIsolationService {
 
     private let sudoersPath = "/etc/sudoers.d/mac-runner"
 
+    /// Strictly validates macOS POSIX usernames to prevent path traversal, `rm -rf /Users/`
+    /// disasters, or newline injection into `/etc/sudoers.d/mac-runner`.
+    static func isValidUsername(_ username: String) -> Bool {
+        guard !username.isEmpty,
+              username.count <= 32,
+              username != "root",
+              username != ".",
+              username != "..",
+              !username.contains("..") else {
+            return false
+        }
+        return username.range(of: #"^[A-Za-z_][A-Za-z0-9._-]{0,31}$"#, options: .regularExpression) != nil
+    }
+
     // MARK: - User Management
 
     func userExists(_ username: String) -> Bool {
+        guard Self.isValidUsername(username) else { return false }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/dscl")
         process.arguments = [".", "-read", "/Users/\(username)"]
+        process.environment = ProcessExecutor.minimalSystemEnvironment
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {
@@ -45,18 +62,21 @@ class UserIsolationService {
     }
 
     func createUser(username: String) throws {
+        guard Self.isValidUsername(username) else {
+            throw IsolationError.userCreationFailed("Invalid username '\(username)'")
+        }
         // Find an available UID in the 400-499 range (system user range)
         let uid = try findAvailableUID()
 
         let commands: [(String, [String])] = [
-            ("Create user record", ["dscl", ".", "-create", "/Users/\(username)"]),
-            ("Set UID", ["dscl", ".", "-create", "/Users/\(username)", "UniqueID", String(uid)]),
-            ("Set GID (staff=20)", ["dscl", ".", "-create", "/Users/\(username)", "PrimaryGroupID", "20"]),
-            ("Set home directory", ["dscl", ".", "-create", "/Users/\(username)", "NFSHomeDirectory", "/Users/\(username)"]),
-            ("Set shell", ["dscl", ".", "-create", "/Users/\(username)", "UserShell", "/bin/zsh"]),
-            ("Set real name", ["dscl", ".", "-create", "/Users/\(username)", "RealName", "Mac Runner Service"]),
-            ("Hide user", ["dscl", ".", "-create", "/Users/\(username)", "IsHidden", "1"]),
-            ("Set password to *", ["dscl", ".", "-create", "/Users/\(username)", "Password", "*"]),
+            ("Create user record", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)"]),
+            ("Set UID", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "UniqueID", String(uid)]),
+            ("Set GID (staff=20)", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "PrimaryGroupID", "20"]),
+            ("Set home directory", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "NFSHomeDirectory", "/Users/\(username)"]),
+            ("Set shell", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "UserShell", "/bin/zsh"]),
+            ("Set real name", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "RealName", "Mac Runner Service"]),
+            ("Hide user", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "IsHidden", "1"]),
+            ("Set password to *", ["/usr/bin/dscl", ".", "-create", "/Users/\(username)", "Password", "*"]),
         ]
 
         for (description, args) in commands {
@@ -69,18 +89,23 @@ class UserIsolationService {
     }
 
     func deleteUser(username: String, removeHome: Bool) throws {
+        guard Self.isValidUsername(username) else {
+            throw IsolationError.userDeletionFailed("Invalid username '\(username)'")
+        }
         // Remove user record
         let dscl = Process()
         dscl.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        dscl.arguments = ["-n", "dscl", ".", "-delete", "/Users/\(username)"]
+        dscl.arguments = ["-n", "/usr/bin/dscl", ".", "-delete", "/Users/\(username)"]
+        dscl.environment = ProcessExecutor.minimalSystemEnvironment
         let pipe = Pipe()
         dscl.standardOutput = pipe
         dscl.standardError = pipe
         try dscl.run()
+        let dsclOut = pipe.fileHandleForReading.readDataToEndOfFile()
         dscl.waitUntilExit()
 
         guard dscl.terminationStatus == 0 else {
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let output = String(data: dsclOut, encoding: .utf8) ?? ""
             throw IsolationError.userDeletionFailed(output)
         }
 
@@ -88,7 +113,8 @@ class UserIsolationService {
         if removeHome {
             let rm = Process()
             rm.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            rm.arguments = ["-n", "rm", "-rf", "/Users/\(username)"]
+            rm.arguments = ["-n", "/bin/rm", "-rf", "/Users/\(username)"]
+            rm.environment = ProcessExecutor.minimalSystemEnvironment
             rm.standardOutput = FileHandle.nullDevice
             rm.standardError = FileHandle.nullDevice
             try rm.run()
@@ -97,6 +123,9 @@ class UserIsolationService {
     }
 
     func setupHomeDirectory(for username: String) throws {
+        guard Self.isValidUsername(username) else {
+            throw IsolationError.homeSetupFailed("Invalid username '\(username)'")
+        }
         let homePath = "/Users/\(username)"
         let runnersPath = "\(homePath)/.mac-runner/runners"
         let tmpPath = "\(homePath)/.tmp"
@@ -104,13 +133,13 @@ class UserIsolationService {
         // Create home, runners, and tmp directories
         for dir in [runnersPath, tmpPath] {
             try ProcessExecutor.runSudoOrThrow(
-                arguments: ["-n", "mkdir", "-p", dir],
+                arguments: ["-n", "/bin/mkdir", "-p", dir],
                 errorMessage: "Failed to create directory: \(dir)"
             )
         }
         // Ensure TMPDIR is private
         try ProcessExecutor.runSudoOrThrow(
-            arguments: ["-n", "chmod", "700", tmpPath],
+            arguments: ["-n", "/bin/chmod", "700", tmpPath],
             errorMessage: "Failed to set permissions on TMPDIR: \(tmpPath)"
         )
 
@@ -136,7 +165,8 @@ class UserIsolationService {
         // Write via sudo tee
         let tee = Process()
         tee.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        tee.arguments = ["-n", "tee", zprofilePath]
+        tee.arguments = ["-n", "/usr/bin/tee", zprofilePath]
+        tee.environment = ProcessExecutor.minimalSystemEnvironment
         let inputPipe = Pipe()
         tee.standardInput = inputPipe
         tee.standardOutput = FileHandle.nullDevice
@@ -148,7 +178,7 @@ class UserIsolationService {
 
         // chown the entire home to the service user
         _ = try ProcessExecutor.runSudo(
-            arguments: ["-n", "chown", "-R", "\(username):staff", homePath],
+            arguments: ["-n", "/usr/sbin/chown", "-R", "\(username):staff", homePath],
             silent: true
         )
     }
@@ -164,8 +194,12 @@ class UserIsolationService {
         enableGUI: Bool = false,
         openFileLimit: Int
     ) throws -> Process {
+        guard Self.isValidUsername(username) else {
+            throw IsolationError.processLaunchFailed("Invalid service username '\(username)'")
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.environment = ProcessExecutor.scrubbedEnvironment()
 
         // Use -n (non-interactive) and zsh -l to source .zprofile for PATH/TMPDIR
         let command = ResourceLimits.shellCommand(
@@ -214,6 +248,10 @@ class UserIsolationService {
     // MARK: - Sudoers
 
     func installSudoersEntry(mainUsername: String, serviceUsername: String) throws {
+        guard Self.isValidUsername(mainUsername), Self.isValidUsername(serviceUsername) else {
+            throw IsolationError.sudoersInstallFailed("Invalid username for sudoers entry")
+        }
+
         // Allow the main user to run sudo -u _macrunner for zsh/bash and kill without password
         // Restrict shell to specific arguments patterns needed for runner management
         let entry = """
@@ -225,45 +263,74 @@ class UserIsolationService {
         \(mainUsername) ALL=(root) NOPASSWD: /usr/sbin/chown -R \(serviceUsername)\\:staff /Users/\(serviceUsername)/*
         """
 
-        // Write to a temp file, validate, then move to sudoers.d
-        let tempPath = NSTemporaryDirectory() + "mac-runner-sudoers"
-        try entry.write(toFile: tempPath, atomically: true, encoding: .utf8)
+        // Create an isolated 0o700 temporary directory and write the sudoers file atomically
+        // with O_CREAT|O_EXCL|O_NOFOLLOW at mode 0o440 to prevent TOCTOU/symlink privilege escalation.
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-runner-sudoers-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stagingDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: stagingDir) }
 
-        // Set correct permissions (sudoers files must be 0440)
-        let chmod = Process()
-        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
-        chmod.arguments = ["0440", tempPath]
-        try chmod.run()
-        chmod.waitUntilExit()
+        let tempPath = stagingDir.appendingPathComponent("mac-runner").path
+        let fd = Darwin.open(tempPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o440)
+        guard fd >= 0 else {
+            throw IsolationError.sudoersInstallFailed("Failed to create staged sudoers file (errno \(errno))")
+        }
+        let entryData = Data(entry.utf8)
+        let writeOK: Bool = entryData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                written += n
+            }
+            return true
+        }
+        _ = Darwin.fsync(fd)
+        Darwin.close(fd)
+        guard writeOK else {
+            throw IsolationError.sudoersInstallFailed("Failed writing staged sudoers file")
+        }
 
         // Validate with visudo
         let visudo = Process()
         visudo.executableURL = URL(fileURLWithPath: "/usr/sbin/visudo")
         visudo.arguments = ["-cf", tempPath]
+        visudo.environment = ProcessExecutor.minimalSystemEnvironment
         let visudoPipe = Pipe()
         visudo.standardOutput = visudoPipe
         visudo.standardError = visudoPipe
         try visudo.run()
+        let visudoData = visudoPipe.fileHandleForReading.readDataToEndOfFile()
         visudo.waitUntilExit()
 
         guard visudo.terminationStatus == 0 else {
-            try? FileManager.default.removeItem(atPath: tempPath)
-            let output = String(data: visudoPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let output = String(data: visudoData, encoding: .utf8) ?? ""
             throw IsolationError.sudoersInstallFailed("Validation failed: \(output)")
         }
 
         // Move to /etc/sudoers.d/ via sudo
         let mv = Process()
         mv.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        mv.arguments = ["-n", "mv", tempPath, sudoersPath]
+        mv.arguments = ["-n", "/bin/mv", tempPath, sudoersPath]
+        mv.environment = ProcessExecutor.minimalSystemEnvironment
         let mvPipe = Pipe()
         mv.standardOutput = mvPipe
         mv.standardError = mvPipe
         try mv.run()
+        let mvData = mvPipe.fileHandleForReading.readDataToEndOfFile()
         mv.waitUntilExit()
 
         guard mv.terminationStatus == 0 else {
-            let output = String(data: mvPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let output = String(data: mvData, encoding: .utf8) ?? ""
             throw IsolationError.sudoersInstallFailed("Failed to install: \(output)")
         }
     }
@@ -273,7 +340,8 @@ class UserIsolationService {
 
         let rm = Process()
         rm.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        rm.arguments = ["-n", "rm", sudoersPath]
+        rm.arguments = ["-n", "/bin/rm", sudoersPath]
+        rm.environment = ProcessExecutor.minimalSystemEnvironment
         rm.standardOutput = FileHandle.nullDevice
         rm.standardError = FileHandle.nullDevice
         try rm.run()
@@ -324,13 +392,15 @@ class UserIsolationService {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/dscl")
             process.arguments = [".", "-search", "/Users", "UniqueID", String(uid)]
+            process.environment = ProcessExecutor.minimalSystemEnvironment
             let pipe = Pipe()
             process.standardOutput = pipe
             process.standardError = FileHandle.nullDevice
             try process.run()
+            let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
 
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let output = String(data: outputData, encoding: .utf8) ?? ""
             if output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return uid
             }

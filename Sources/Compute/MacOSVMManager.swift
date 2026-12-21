@@ -158,9 +158,11 @@ actor MacOSVMManager {
         instances[instance.id] = instance
 
         do {
-            try persistRegistry(upserting: instance)
+            // Atomically verify & persist the .starting slot reservation under flock(LOCK_EX)
+            // so concurrent tasks AND concurrent processes can never exceed maxConcurrentVMs.
+            try persistRegistry(upserting: instance, enforceSlotLimit: maxConcurrentVMs)
         } catch {
-            // Roll back initial .starting reservation if registry write fails before boot begins.
+            // Roll back initial .starting reservation if registry write or cross-process slot check fails.
             instance.state = previousState
             instance.ownerPID = previousOwnerPID
             instance.lastError = error.localizedDescription
@@ -357,15 +359,26 @@ actor MacOSVMManager {
             try await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
         }
 
-        if instance.profile.securityPolicy.wipeEphemeralDiskOnTeardown {
+        // Re-verify actor state after async suspension so a concurrent startVM cannot have
+        // its ephemeral disk wiped out from underneath a live guest.
+        guard let latest = instances[instance.id], !latest.state.occupiesHardwareSlot else {
+            throw MacOSVMError.invalidStateTransition(
+                name: instance.name,
+                from: instances[instance.id]?.state ?? .destroyed,
+                action: "destroy"
+            )
+        }
+        _ = bumpEpoch(for: instance.id)
+
+        if latest.profile.securityPolicy.wipeEphemeralDiskOnTeardown {
             try cloneManager.wipeEphemeralWorkspace(
-                for: instance.id,
-                secureWipe: instance.profile.securityPolicy.secureWipeOnTeardown
+                for: latest.id,
+                secureWipe: latest.profile.securityPolicy.secureWipeOnTeardown
             )
         }
 
-        instances.removeValue(forKey: instance.id)
-        try persistRegistry(removing: instance.id)
+        instances.removeValue(forKey: latest.id)
+        try persistRegistry(removing: latest.id)
     }
 
     private func bumpEpoch(for id: UUID) -> UInt64 {
@@ -399,13 +412,23 @@ actor MacOSVMManager {
     // MARK: - Persistence
 
     /// Process-locked read/modify/write persistence so concurrent CLI and GUI `MacOSVMManager`
-    /// instances never clobber each other's VM records.
-    private func persistRegistry(upserting: VMInstance? = nil, removing: UUID? = nil) throws {
+    /// instances never clobber each other's VM records or race past the 2-VM slot cap.
+    /// Enforces `0o700` directory and `0o600` file permissions.
+    private func persistRegistry(
+        upserting: VMInstance? = nil,
+        removing: UUID? = nil,
+        enforceSlotLimit: Int? = nil
+    ) throws {
         let dir = registryURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
         let lockPath = dir.appendingPathComponent("registry.lock").path
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw MacOSVMError.driverError("Failed to open VM registry lock file at '\(lockPath)'")
         }
@@ -418,6 +441,16 @@ actor MacOSVMManager {
         }
 
         var merged = Self.loadRegistry(from: registryURL)
+        if let limit = enforceSlotLimit, let candidate = upserting, candidate.state.occupiesHardwareSlot {
+            let existingActiveExcludingSelf = merged.values
+                .filter { $0.id != candidate.id && $0.state.occupiesHardwareSlot }
+                .count
+            guard existingActiveExcludingSelf < limit else {
+                // Keep in-memory state aligned with the authoritative locked registry.
+                instances = merged
+                throw MacOSVMError.slotLimitReached(active: existingActiveExcludingSelf, limit: limit)
+            }
+        }
         if let upserting {
             merged[upserting.id] = upserting
         }
@@ -431,12 +464,55 @@ actor MacOSVMManager {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(Array(merged.values))
-        try data.write(to: registryURL, options: .atomic)
+        try Self.writePrivateFileAtomically(data, to: registryURL)
+    }
+
+    private static func writePrivateFileAtomically(_ data: Data, to destination: URL) throws {
+        let tmpURL = destination
+            .deletingLastPathComponent()
+            .appendingPathComponent(".registry.\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmpURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw MacOSVMError.driverError("Failed to create temp registry file (errno \(errno))")
+        }
+        var closed = false
+        defer { if !closed { Darwin.close(fd) } }
+
+        let ok: Bool = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                written += n
+            }
+            return true
+        }
+        guard ok else {
+            Darwin.close(fd)
+            closed = true
+            _ = Darwin.unlink(tmpURL.path)
+            throw MacOSVMError.driverError("Failed writing VM registry file")
+        }
+        _ = Darwin.fsync(fd)
+        Darwin.close(fd)
+        closed = true
+        guard Darwin.rename(tmpURL.path, destination.path) == 0 else {
+            let code = errno
+            _ = Darwin.unlink(tmpURL.path)
+            throw MacOSVMError.driverError("Failed to commit VM registry file (errno \(code))")
+        }
     }
 
     private static func loadRegistry(from url: URL) -> [UUID: VMInstance] {
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else {
+        guard let data = try? HostSecurityVerifier.readRegularFileSafely(
+            atPath: url.path,
+            maxBytes: 4 * 1024 * 1024
+        ) else {
             return [:]
         }
         let decoder = JSONDecoder()

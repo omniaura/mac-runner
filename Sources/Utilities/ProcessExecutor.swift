@@ -3,6 +3,34 @@ import Foundation
 /// Utility for executing shell processes with common patterns.
 /// Eliminates duplicate Process setup code across the codebase.
 enum ProcessExecutor {
+    /// Minimal trusted system environment for security-sensitive system tools
+    /// (`csrutil`, `mount`, `bputil`, `profiles`, `pfctl`, etc.).
+    static let minimalSystemEnvironment: [String: String] = [
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "LC_ALL": "C",
+        "LANG": "C"
+    ]
+
+    /// Returns a copy of `base` with dangerous dynamic-linker, shell-startup, and
+    /// sidecar secret variables removed so child processes cannot be hijacked or leak secrets.
+    static func scrubbedEnvironment(
+        from base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = base
+        for key in Array(env.keys) {
+            let upper = key.uppercased()
+            if upper.hasPrefix("DYLD_") ||
+               upper.hasPrefix("LD_") ||
+               upper == "SIDECAR_TOKEN" ||
+               upper == "BASH_ENV" ||
+               upper == "ENV" ||
+               upper == "IFS" {
+                env.removeValue(forKey: key)
+            }
+        }
+        return env
+    }
+
     /// Result of a process execution
     struct ProcessResult {
         let terminationStatus: Int32
@@ -24,6 +52,7 @@ enum ProcessExecutor {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = scrubbedEnvironment()
 
         let pipe = Pipe()
         if silent {
@@ -57,6 +86,7 @@ enum ProcessExecutor {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = scrubbedEnvironment()
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -154,6 +184,7 @@ enum ProcessExecutor {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = scrubbedEnvironment()
 
         if let workingDir = workingDirectory {
             process.currentDirectoryURL = URL(fileURLWithPath: workingDir)
@@ -198,6 +229,7 @@ enum ProcessExecutor {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = scrubbedEnvironment()
 
         if let workingDir = workingDirectory {
             process.currentDirectoryURL = URL(fileURLWithPath: workingDir)

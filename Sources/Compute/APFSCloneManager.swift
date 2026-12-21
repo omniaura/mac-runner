@@ -33,8 +33,9 @@ struct APFSCloneManager: Sendable {
             .appendingPathComponent("vms", isDirectory: true)
     }
 
-    /// Creates an isolated workspace directory for `vmID` and clones the base disk
-    /// image (and optional auxiliary storage) using APFS CoW `clonefile(2)`.
+    /// Creates an isolated workspace directory (`0o700`) for `vmID` and clones the base disk
+    /// image (and optional auxiliary storage) using APFS CoW `clonefile(2)` (`CLONE_NOFOLLOW`)
+    /// with `0o600` file permissions.
     func createEphemeralSnapshot(
         vmID: UUID,
         baseImageURL: URL,
@@ -42,15 +43,29 @@ struct APFSCloneManager: Sendable {
         forceFallbackCopy: Bool = false
     ) throws -> EphemeralVMSnapshot {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: baseImageURL.path) else {
-            throw MacOSVMError.baseImageNotFound(baseImageURL.path)
-        }
+        try validateSourcePath(baseImageURL, label: "baseImagePath")
+
+        try fm.createDirectory(
+            at: rootDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
 
         let workspaceDir = rootDirectory.appendingPathComponent(vmID.uuidString, isDirectory: true)
-        try fm.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: workspaceDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: workspaceDir.path)
 
-        let diskExt = baseImageURL.pathExtension.isEmpty ? "img" : baseImageURL.pathExtension
-        let destDiskURL = workspaceDir.appendingPathComponent("disk.\(diskExt)")
+        let rawExt = baseImageURL.pathExtension
+        let safeExt = (!rawExt.isEmpty && rawExt.count <= 16 &&
+                       rawExt.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) })
+            ? rawExt
+            : "img"
+        let destDiskURL = workspaceDir.appendingPathComponent("disk.\(safeExt)")
 
         let method: APFSCloneMethod
         do {
@@ -59,6 +74,7 @@ struct APFSCloneManager: Sendable {
                 to: destDiskURL,
                 forceFallbackCopy: forceFallbackCopy
             )
+            enforcePrivatePermissions(at: destDiskURL)
         } catch {
             try? fm.removeItem(at: workspaceDir)
             throw error
@@ -66,13 +82,16 @@ struct APFSCloneManager: Sendable {
 
         var auxDestURL: URL?
         if let auxTemplate = auxiliaryStorageTemplateURL {
-            guard fm.fileExists(atPath: auxTemplate.path) else {
+            do {
+                try validateSourcePath(auxTemplate, label: "auxiliaryStorageTemplatePath", missingAsInvalidProfile: true)
+            } catch {
                 try? fm.removeItem(at: workspaceDir)
-                throw MacOSVMError.invalidProfile("Auxiliary storage template not found at '\(auxTemplate.path)'")
+                throw error
             }
             let destAux = workspaceDir.appendingPathComponent("auxiliary.img")
             do {
                 _ = try cloneItem(from: auxTemplate, to: destAux, forceFallbackCopy: forceFallbackCopy)
+                enforcePrivatePermissions(at: destAux)
                 auxDestURL = destAux
             } catch {
                 try? fm.removeItem(at: workspaceDir)
@@ -89,7 +108,47 @@ struct APFSCloneManager: Sendable {
         )
     }
 
-    /// Clones a file or bundle using Darwin `clonefile(2)` on APFS, falling back to
+    /// Validates that a source image/template path is absolute, contains no traversal or NUL bytes,
+    /// exists, and is NOT a symlink or special device file (`lstat`).
+    private func validateSourcePath(
+        _ url: URL,
+        label: String,
+        missingAsInvalidProfile: Bool = false
+    ) throws {
+        let path = url.path
+        guard path.hasPrefix("/"),
+              !path.contains("\0"),
+              !url.pathComponents.contains("..") else {
+            throw MacOSVMError.invalidProfile("\(label) must be an absolute path without '..' traversal")
+        }
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            if missingAsInvalidProfile {
+                throw MacOSVMError.invalidProfile("Auxiliary storage template not found at '\(path)'")
+            }
+            throw MacOSVMError.baseImageNotFound(path)
+        }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            throw MacOSVMError.invalidProfile("Refusing symlink for \(label) at '\(path)'")
+        }
+        guard fileType == S_IFREG || fileType == S_IFDIR else {
+            throw MacOSVMError.invalidProfile("\(label) at '\(path)' must be a regular file or bundle directory")
+        }
+    }
+
+    private func enforcePrivatePermissions(at url: URL) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFREG {
+            _ = Darwin.chmod(url.path, 0o600)
+        } else if fileType == S_IFDIR {
+            _ = Darwin.chmod(url.path, 0o700)
+        }
+    }
+
+    /// Clones a file or bundle using Darwin `clonefile(2)` (`CLONE_NOFOLLOW`) on APFS, falling back to
     /// `FileManager.copyItem` if `clonefile` is unsupported (e.g., cross-device EXDEV or non-APFS).
     func cloneItem(
         from source: URL,
@@ -97,6 +156,14 @@ struct APFSCloneManager: Sendable {
         forceFallbackCopy: Bool = false
     ) throws -> APFSCloneMethod {
         let fm = FileManager.default
+        var srcStat = stat()
+        guard lstat(source.path, &srcStat) == 0, (srcStat.st_mode & S_IFMT) != S_IFLNK else {
+            throw MacOSVMError.cloneFailed(
+                source: source.path,
+                destination: destination.path,
+                reason: "Refusing to clone missing or symlinked source"
+            )
+        }
         if fm.fileExists(atPath: destination.path) {
             try fm.removeItem(at: destination)
         }
@@ -104,10 +171,11 @@ struct APFSCloneManager: Sendable {
         if !forceFallbackCopy {
             let rc = source.path.withCString { srcPtr in
                 destination.path.withCString { dstPtr in
-                    clonefile(srcPtr, dstPtr, 0)
+                    clonefile(srcPtr, dstPtr, UInt32(CLONE_NOFOLLOW))
                 }
             }
             if rc == 0 {
+                enforcePrivatePermissions(at: destination)
                 return .apfsClonefile
             }
             let err = errno
@@ -116,6 +184,7 @@ struct APFSCloneManager: Sendable {
                 // Still attempt fallback copy once before failing, in case of sandboxed volumes.
                 do {
                     try fm.copyItem(at: source, to: destination)
+                    enforcePrivatePermissions(at: destination)
                     return .sparseCopyFallback
                 } catch {
                     throw MacOSVMError.cloneFailed(
@@ -129,6 +198,7 @@ struct APFSCloneManager: Sendable {
 
         do {
             try fm.copyItem(at: source, to: destination)
+            enforcePrivatePermissions(at: destination)
             return .sparseCopyFallback
         } catch {
             throw MacOSVMError.cloneFailed(
@@ -139,75 +209,235 @@ struct APFSCloneManager: Sendable {
         }
     }
 
-    /// Overwrites ephemeral VM disk headers/metadata (or the entire file for small files <= `maxFullWipeBytes`)
-    /// with zeros and flushes to disk before unlinking. Handles directories recursively.
+    /// Overwrites ephemeral VM disk headers/metadata, `VZMacAuxiliaryStorage` (EFI/NVRAM),
+    /// machine identifier files, and temp files with zeros using `O_NOFOLLOW` + `fsync` before
+    /// unlinking. Strictly enforces canonical containment inside `rootDirectory` and NEVER
+    /// follows symlinks inside or outside the VM workspace.
     func secureWipe(
         at url: URL,
         maxFullWipeBytes: UInt64 = 16 * 1_048_576,
         headerWipeBytes: Int = 4 * 1_048_576
     ) throws {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return }
 
-        if isDir.boolValue {
-            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
-                var filesToWipe: [URL] = []
-                for case let itemURL as URL in enumerator {
-                    let values = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                    if values?.isRegularFile == true && values?.isSymbolicLink != true {
-                        filesToWipe.append(itemURL)
-                    }
-                }
-                for fileURL in filesToWipe {
-                    try zeroizeFile(at: fileURL, maxFullWipeBytes: maxFullWipeBytes, headerWipeBytes: headerWipeBytes)
-                }
+        let resolvedRoot = rootDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let fileType = st.st_mode & S_IFMT
+
+        // Never follow a symlink at the top-level target path.
+        if fileType == S_IFLNK {
+            let parentResolved = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            guard parentResolved == resolvedRoot || parentResolved.hasPrefix(resolvedRoot + "/") else {
+                throw MacOSVMError.cleanupFailed(
+                    path: url.path,
+                    reason: "Refusing to wipe symlink outside VM root '\(resolvedRoot)'"
+                )
             }
-            try fm.removeItem(at: url)
-        } else {
-            try zeroizeFile(at: url, maxFullWipeBytes: maxFullWipeBytes, headerWipeBytes: headerWipeBytes)
-            try fm.removeItem(at: url)
-        }
-    }
-
-    private func zeroizeFile(at fileURL: URL, maxFullWipeBytes: UInt64, headerWipeBytes: Int) throws {
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-              let fileSize = attrs[.size] as? UInt64,
-              fileSize > 0 else {
+            // Unlink only the symlink entry itself; never touch or zeroize its target.
+            guard Darwin.unlink(url.path) == 0 else {
+                throw MacOSVMError.cleanupFailed(
+                    path: url.path,
+                    reason: "Failed to unlink symlink (errno \(errno))"
+                )
+            }
             return
         }
 
-        let handle = try FileHandle(forUpdating: fileURL)
-        defer {
-            try? handle.synchronize()
-            try? handle.close()
+        let resolvedTarget = url.standardizedFileURL.resolvingSymlinksInPath().path
+        guard resolvedTarget.hasPrefix(resolvedRoot + "/") else {
+            throw MacOSVMError.cleanupFailed(
+                path: url.path,
+                reason: "Refusing to secureWipe path outside VM root '\(resolvedRoot)'"
+            )
         }
 
-        let chunkSize = 65_536
-        let zeroChunk = Data(count: chunkSize)
+        if fileType == S_IFDIR {
+            try secureWipeDirectoryContents(
+                at: url,
+                canonicalBoundary: resolvedTarget,
+                maxFullWipeBytes: maxFullWipeBytes,
+                headerWipeBytes: headerWipeBytes
+            )
+            if Darwin.rmdir(url.path) != 0 && errno != ENOENT {
+                try FileManager.default.removeItem(at: url)
+            }
+        } else if fileType == S_IFREG {
+            try zeroizeAndUnlinkFile(
+                at: url,
+                maxFullWipeBytes: maxFullWipeBytes,
+                headerWipeBytes: headerWipeBytes
+            )
+        } else {
+            // Non-regular special node inside workspace: unlink without opening.
+            _ = Darwin.unlink(url.path)
+        }
+    }
 
-        let bytesToZeroAtStart: UInt64 = fileSize <= maxFullWipeBytes
-            ? fileSize
-            : min(fileSize, UInt64(max(chunkSize, headerWipeBytes)))
+    private func secureWipeDirectoryContents(
+        at directoryURL: URL,
+        canonicalBoundary: String,
+        maxFullWipeBytes: UInt64,
+        headerWipeBytes: Int
+    ) throws {
+        let fm = FileManager.default
+        // Include hidden/temp files (options: []) so zero residual state can survive.
+        let children = try fm.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: []
+        )
 
-        try handle.seek(toOffset: 0)
-        var remaining = bytesToZeroAtStart
-        while remaining > 0 {
-            let n = Int(min(UInt64(chunkSize), remaining))
-            let slice = n == chunkSize ? zeroChunk : Data(count: n)
-            try handle.write(contentsOf: slice)
-            remaining -= UInt64(n)
+        for child in children {
+            var childStat = stat()
+            guard lstat(child.path, &childStat) == 0 else { continue }
+            let childType = childStat.st_mode & S_IFMT
+
+            // Symlinks inside a workspace MUST NEVER be followed or zeroized — unlink the link only.
+            if childType == S_IFLNK {
+                _ = Darwin.unlink(child.path)
+                continue
+            }
+
+            let resolvedChild = child.standardizedFileURL.resolvingSymlinksInPath().path
+            guard resolvedChild.hasPrefix(canonicalBoundary + "/") else {
+                throw MacOSVMError.cleanupFailed(
+                    path: child.path,
+                    reason: "Refusing to wipe entry escaping workspace boundary '\(canonicalBoundary)'"
+                )
+            }
+
+            if childType == S_IFDIR {
+                try secureWipeDirectoryContents(
+                    at: child,
+                    canonicalBoundary: canonicalBoundary,
+                    maxFullWipeBytes: maxFullWipeBytes,
+                    headerWipeBytes: headerWipeBytes
+                )
+                if Darwin.rmdir(child.path) != 0 && errno != ENOENT {
+                    try fm.removeItem(at: child)
+                }
+            } else if childType == S_IFREG {
+                // Always fully zeroize auxiliary storage (EFI/NVRAM), machine identifiers, and temp files.
+                let lowerName = child.lastPathComponent.lowercased()
+                let isSensitiveMetadata = lowerName.contains("auxiliary") ||
+                    lowerName.contains("nvram") ||
+                    lowerName.contains("machine") ||
+                    lowerName.hasSuffix(".tmp")
+                let effectiveFullWipeCap = isSensitiveMetadata ? max(maxFullWipeBytes, 64 * 1_048_576) : maxFullWipeBytes
+                try zeroizeAndUnlinkFile(
+                    at: child,
+                    maxFullWipeBytes: effectiveFullWipeCap,
+                    headerWipeBytes: headerWipeBytes
+                )
+            } else {
+                _ = Darwin.unlink(child.path)
+            }
+        }
+    }
+
+    /// Zeroizes a regular file opened strictly with `O_RDWR | O_NOFOLLOW | O_CLOEXEC`, flushes
+    /// via `fsync` + `F_FULLFSYNC`, closes the descriptor, and unlinks the file.
+    private func zeroizeAndUnlinkFile(at fileURL: URL, maxFullWipeBytes: UInt64, headerWipeBytes: Int) throws {
+        // Ensure owner write bit so read-only temp/NVRAM files can still be zeroized before unlink.
+        var preStat = stat()
+        if lstat(fileURL.path, &preStat) == 0 {
+            if (preStat.st_mode & S_IFMT) == S_IFLNK {
+                _ = Darwin.unlink(fileURL.path)
+                return
+            }
+            if (preStat.st_mode & S_IWUSR) == 0 {
+                _ = Darwin.chmod(fileURL.path, 0o600)
+            }
         }
 
-        // For large disk images, also zeroize the trailing 64 KiB (GPT backup header / APFS footer).
-        if fileSize > bytesToZeroAtStart {
-            let tailBytes = min(UInt64(chunkSize), fileSize - bytesToZeroAtStart)
-            try handle.seek(toOffset: fileSize - tailBytes)
-            let tailSlice = tailBytes == UInt64(chunkSize) ? zeroChunk : Data(count: Int(tailBytes))
-            try handle.write(contentsOf: tailSlice)
+        let fd = Darwin.open(fileURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ELOOP {
+                // Swapped with symlink in TOCTOU window: unlink link only, do NOT follow.
+                _ = Darwin.unlink(fileURL.path)
+                return
+            }
+            if errno == ENOENT { return }
+            throw MacOSVMError.cleanupFailed(
+                path: fileURL.path,
+                reason: "Failed to open file for secure wipe (errno \(errno))"
+            )
         }
-        try handle.synchronize()
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            _ = Darwin.unlink(fileURL.path)
+            return
+        }
+
+        let fileSize = st.st_size > 0 ? UInt64(st.st_size) : 0
+        if fileSize > 0 {
+            let chunkSize = 65_536
+            let zeroChunk = [UInt8](repeating: 0, count: chunkSize)
+
+            let bytesToZeroAtStart: UInt64 = fileSize <= maxFullWipeBytes
+                ? fileSize
+                : min(fileSize, UInt64(max(chunkSize, headerWipeBytes)))
+
+            _ = Darwin.lseek(fd, 0, SEEK_SET)
+            var remaining = bytesToZeroAtStart
+            while remaining > 0 {
+                let toWrite = Int(min(UInt64(chunkSize), remaining))
+                let written = zeroChunk.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    var offset = 0
+                    while offset < toWrite {
+                        let n = Darwin.write(fd, base.advanced(by: offset), toWrite - offset)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            return -1
+                        }
+                        if n == 0 { return -1 }
+                        offset += n
+                    }
+                    return offset
+                }
+                if written < 0 {
+                    Darwin.close(fd)
+                    throw MacOSVMError.cleanupFailed(
+                        path: fileURL.path,
+                        reason: "Write failed during secure wipe (errno \(errno))"
+                    )
+                }
+                remaining -= UInt64(written)
+            }
+
+            // For large disk images, also zeroize the trailing 64 KiB (GPT backup header / APFS footer).
+            if fileSize > bytesToZeroAtStart {
+                let tailBytes = Int(min(UInt64(chunkSize), fileSize - bytesToZeroAtStart))
+                _ = Darwin.lseek(fd, off_t(fileSize - UInt64(tailBytes)), SEEK_SET)
+                zeroChunk.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        var offset = 0
+                        while offset < tailBytes {
+                            let n = Darwin.write(fd, base.advanced(by: offset), tailBytes - offset)
+                            if n <= 0 {
+                                if n < 0 && errno == EINTR { continue }
+                                break
+                            }
+                            offset += n
+                        }
+                    }
+                }
+            }
+
+            _ = Darwin.fsync(fd)
+            _ = Darwin.fcntl(fd, F_FULLFSYNC)
+        }
+
+        Darwin.close(fd)
+        if Darwin.unlink(fileURL.path) != 0 && errno != ENOENT {
+            throw MacOSVMError.cleanupFailed(
+                path: fileURL.path,
+                reason: "Failed to unlink zeroized file (errno \(errno))"
+            )
+        }
     }
 
     /// Cleanly wipes an ephemeral VM workspace directory on teardown.
@@ -218,11 +448,40 @@ struct APFSCloneManager: Sendable {
         try wipeWorkspaceDirectory(workspaceDir, secureWipe: secureWipe)
     }
 
-    /// Cleanly wipes a workspace directory after validating it lives inside `rootDirectory`.
+    /// Cleanly wipes a workspace directory after validating it lives inside `rootDirectory`
+    /// and is not a symlink escaping outside `rootDirectory`.
     func wipeWorkspaceDirectory(_ directory: URL, secureWipe: Bool = false) throws {
         let resolvedRoot = rootDirectory.standardizedFileURL.resolvingSymlinksInPath().path
-        let resolvedTarget = directory.standardizedFileURL.resolvingSymlinksInPath().path
 
+        var st = stat()
+        guard lstat(directory.path, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw MacOSVMError.cleanupFailed(
+                path: directory.path,
+                reason: "lstat failed (errno \(errno))"
+            )
+        }
+
+        // If the workspace path itself was replaced with a symlink, verify its parent is inside
+        // rootDirectory and unlink ONLY the symlink without touching its target.
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+            let parentResolved = directory.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            guard parentResolved == resolvedRoot || parentResolved.hasPrefix(resolvedRoot + "/") else {
+                throw MacOSVMError.cleanupFailed(
+                    path: directory.path,
+                    reason: "Refusing to wipe symlink outside VM root '\(resolvedRoot)'"
+                )
+            }
+            guard Darwin.unlink(directory.path) == 0 else {
+                throw MacOSVMError.cleanupFailed(
+                    path: directory.path,
+                    reason: "Failed to unlink workspace symlink (errno \(errno))"
+                )
+            }
+            return
+        }
+
+        let resolvedTarget = directory.standardizedFileURL.resolvingSymlinksInPath().path
         guard resolvedTarget.hasPrefix(resolvedRoot + "/") else {
             throw MacOSVMError.cleanupFailed(
                 path: directory.path,
@@ -231,7 +490,6 @@ struct APFSCloneManager: Sendable {
         }
 
         let fm = FileManager.default
-        guard fm.fileExists(atPath: directory.path) else { return }
         do {
             if secureWipe {
                 try self.secureWipe(at: directory)

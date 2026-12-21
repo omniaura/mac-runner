@@ -222,13 +222,28 @@ struct DeclarativeConfig: Codable, Equatable {
     }
 
     static let supportedVersion = 1
+    static let maxConfigBytes = 512 * 1024
 
     static func parse(_ text: String) throws -> DeclarativeConfig {
+        guard text.utf8.count <= maxConfigBytes else {
+            throw DeclarativeConfigError.invalid("config exceeds maximum allowed size (\(maxConfigBytes) bytes)")
+        }
+        // Reject YAML anchors/aliases (prevents billion-laughs exponential expansion DoS).
+        if text.range(of: #"(?:^|[\s\[{,])([&*][A-Za-z0-9_-]+)"#, options: .regularExpression) != nil {
+            throw DeclarativeConfigError.invalid("YAML anchors and aliases are not permitted in .mac-runner.yml")
+        }
         do {
             try rejectUnknownKeys(in: text)
             let config = try YAMLDecoder().decode(DeclarativeConfig.self, from: text)
             if let version = config.version, version != supportedVersion {
                 throw DeclarativeConfigError.invalid("version \(version) isn't supported (this Mac Runner reads version \(supportedVersion))")
+            }
+            if let teamID = config.resolvedExpectedTeamID() {
+                let validTeamID = teamID.count == 10 &&
+                    teamID.utf8.allSatisfy { ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x30 && $0 <= 0x39) }
+                guard validTeamID else {
+                    throw DeclarativeConfigError.invalid("expected_team_id must be a 10-character uppercase alphanumeric Apple Team ID")
+                }
             }
             if config.compute != nil || config.egressTunnel != nil {
                 if let maxSlots = config.compute?.maxVMSlots,
@@ -304,24 +319,49 @@ struct DeclarativeConfig: Codable, Equatable {
         var result: [DesiredRunner] = []
         for spec in runners {
             let name = spec.name.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty, name.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
-                throw DeclarativeConfigError.invalid("runner name '\(spec.name)' may only contain letters, digits, '.', '_' and '-'")
+            guard !name.isEmpty,
+                  name.count <= 64,
+                  !name.contains(".."),
+                  name.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil else {
+                throw DeclarativeConfigError.invalid("runner name '\(spec.name)' may only contain letters, digits, '.', '_' and '-' (1-64 chars, starting with alphanumeric, no '..')")
             }
             let target: RunnerTarget
             switch (spec.repo, spec.org) {
             case let (repo?, nil):
                 let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
-                guard parts.count == 2, parts.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
-                    throw DeclarativeConfigError.invalid("\(name): repo must be owner/name")
+                guard parts.count == 2,
+                      parts.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
+                      !repo.contains(".."),
+                      repo.range(of: #"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
+                    throw DeclarativeConfigError.invalid("\(name): repo must be owner/name (alphanumeric, '.', '_', '-')")
                 }
                 target = RunnerTarget(scope: .repo, identifier: repo)
             case let (nil, org?):
-                guard !org.trimmingCharacters(in: .whitespaces).isEmpty, !org.contains("/") else {
-                    throw DeclarativeConfigError.invalid("\(name): org must be an organization login (no slashes)")
+                guard !org.trimmingCharacters(in: .whitespaces).isEmpty,
+                      !org.contains("/"),
+                      !org.contains(".."),
+                      org.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
+                    throw DeclarativeConfigError.invalid("\(name): org must be an organization login (no slashes, alphanumeric/._-)")
                 }
                 target = RunnerTarget(scope: .org, identifier: org)
             default:
                 throw DeclarativeConfigError.invalid("\(name): set exactly one of repo or org")
+            }
+            if let labels = spec.labels {
+                for label in labels {
+                    guard !label.isEmpty,
+                          label.count <= 64,
+                          label.range(of: #"^[A-Za-z0-9._:/-]+$"#, options: .regularExpression) != nil else {
+                        throw DeclarativeConfigError.invalid("\(name): invalid runner label '\(label)'")
+                    }
+                }
+            }
+            if let image = spec.image {
+                guard !image.isEmpty,
+                      image.count <= 255,
+                      image.range(of: #"^[A-Za-z0-9._:/@-]+$"#, options: .regularExpression) != nil else {
+                    throw DeclarativeConfigError.invalid("\(name): invalid container image reference")
+                }
             }
             let count = spec.count ?? 1
             guard (1...50).contains(count) else {
@@ -332,8 +372,8 @@ struct DeclarativeConfig: Codable, Equatable {
             if spec.image != nil && effectiveIsolation != .container {
                 throw DeclarativeConfigError.invalid("\(name): image requires container isolation")
             }
-            if let openFiles = spec.openFiles, openFiles < 1 {
-                throw DeclarativeConfigError.invalid("\(name): open-files must be positive")
+            if let openFiles = spec.openFiles, !(1...1_048_576).contains(openFiles) {
+                throw DeclarativeConfigError.invalid("\(name): open-files must be between 1 and 1048576")
             }
 
             let desired = DesiredRunner(

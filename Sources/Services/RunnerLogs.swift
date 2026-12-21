@@ -79,9 +79,10 @@ enum RunnerLogs {
     // MARK: - Writing
 
     /// Open (creating if needed) a log for appending without truncating it.
-    /// O_APPEND keeps writes at the end even after the file is truncated by rotation.
+    /// Uses `O_NOFOLLOW | O_CLOEXEC` and `0o600` permissions to block symlink overwrite attacks
+    /// and prevent world-readable runner logs.
     static func openForAppending(_ path: String) throws -> FileHandle {
-        let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        let fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
         }
