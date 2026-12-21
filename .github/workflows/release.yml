@@ -64,7 +64,6 @@ jobs:
           dry_run: true
           extra_plugins: |
             @semantic-release/changelog
-            @semantic-release/git
             conventional-changelog-conventionalcommits
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -362,20 +361,8 @@ jobs:
           echo "Updated cask to version ${VERSION} (repo ${GITHUB_REPOSITORY}) with SHA256 ${SHA256}"
           cat Casks/mac-runner.rb
 
-      - name: Run semantic-release
-        uses: cycjimmy/semantic-release-action@v4
-        with:
-          extra_plugins: |
-            @semantic-release/changelog
-            @semantic-release/git
-            conventional-changelog-conventionalcommits
+      - name: Generate SHA256SUMS.txt
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Upload artifacts to release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           (
@@ -387,6 +374,28 @@ jobs:
               > SHA256SUMS.txt
           )
           cat build/SHA256SUMS.txt
+
+      - name: Upload updated cask artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-runner-cask
+          path: Casks/mac-runner.rb
+
+      - name: Run semantic-release
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          extra_plugins: |
+            @semantic-release/changelog
+            conventional-changelog-conventionalcommits
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload artifacts to release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
           gh release upload "v${VERSION}" \
             "build/MacRunner-${VERSION}.zip" \
             "build/MacRunner-${VERSION}.dmg" \
@@ -401,11 +410,11 @@ jobs:
     needs: [check-release, build-and-release]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout mac-runner (for cask source)
-        uses: actions/checkout@v4
+      - name: Download updated cask artifact
+        uses: actions/download-artifact@v4
         with:
-          ref: main
-          fetch-depth: 1
+          name: mac-runner-cask
+          path: cask-artifact
 
       - name: Checkout homebrew-tap
         uses: actions/checkout@v4
@@ -416,7 +425,7 @@ jobs:
 
       - name: Update cask in homebrew-tap
         run: |
-          cp Casks/mac-runner.rb homebrew-tap/Casks/mac-runner.rb
+          cp cask-artifact/mac-runner.rb homebrew-tap/Casks/mac-runner.rb
 
       - name: Commit and push
         env:
