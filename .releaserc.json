@@ -31,15 +31,16 @@
           {
             "path": "build/*.dmg",
             "label": "MacRunner DMG (${nextRelease.version})"
+          },
+          {
+            "path": "build/mac-runner-darwin-arm64",
+            "label": "mac-runner standalone arm64 sidecar (${nextRelease.version})"
+          },
+          {
+            "path": "build/SHA256SUMS.txt",
+            "label": "SHA256SUMS.txt"
           }
         ]
-      }
-    ],
-    [
-      "@semantic-release/git",
-      {
-        "assets": ["CHANGELOG.md", "Casks/mac-runner.rb"],
-        "message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
       }
     ]
   ]
