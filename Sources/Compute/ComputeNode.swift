@@ -226,6 +226,8 @@ actor LeaseManager {
 
     private var leases: [UUID: ComputeLease] = [:]
     private var inFlightLeaseIDs: Set<UUID> = []
+    /// Rejected leases whose VM teardown failed and must be retried automatically by enforcement.
+    private var pendingCleanupVMIDs: [UUID: UUID] = [:]
     private var lastProtectionSnapshot: HostProtectionSnapshot
     private var operatingMode: NodeOperatingMode
 
@@ -361,6 +363,9 @@ actor LeaseManager {
                     retainedVMID = provisionalID
                 }
             }
+            if let retainedVMID {
+                pendingCleanupVMIDs[request.leaseID] = retainedVMID
+            }
             let failed = ComputeLease(
                 leaseID: request.leaseID,
                 tenantID: request.tenantID,
@@ -370,7 +375,7 @@ actor LeaseManager {
                 status: .rejected,
                 admittedAt: snapshot.now,
                 expiresAt: snapshot.now,
-                completedAt: snapshot.now,
+                completedAt: retainedVMID == nil ? snapshot.now : nil,
                 terminationReason: error.localizedDescription,
                 rejectionReasons: [.vmProvisioningFailed]
             )
@@ -389,6 +394,9 @@ actor LeaseManager {
             } catch {
                 retainedVMID = vm.id
             }
+            if let retainedVMID {
+                pendingCleanupVMIDs[request.leaseID] = retainedVMID
+            }
             let rejected = ComputeLease(
                 leaseID: request.leaseID,
                 tenantID: request.tenantID,
@@ -398,7 +406,7 @@ actor LeaseManager {
                 status: .rejected,
                 admittedAt: lastProtectionSnapshot.now,
                 expiresAt: lastProtectionSnapshot.now,
-                completedAt: lastProtectionSnapshot.now,
+                completedAt: retainedVMID == nil ? lastProtectionSnapshot.now : nil,
                 terminationReason: postBootReasons.map(\.rawValue).joined(separator: ","),
                 rejectionReasons: postBootReasons
             )
@@ -435,6 +443,27 @@ actor LeaseManager {
         terminateDrainingImmediately: Bool = false
     ) async throws -> [LeaseReceipt] {
         lastProtectionSnapshot = snapshot
+
+        // Always retry any cleanup-pending VMs from prior failed teardowns.
+        for (leaseID, vmID) in pendingCleanupVMIDs {
+            do {
+                try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+                pendingCleanupVMIDs.removeValue(forKey: leaseID)
+                if var lease = leases[leaseID] {
+                    lease.completedAt = snapshot.now
+                    leases[leaseID] = lease
+                }
+            } catch MacOSVMError.vmNotFound {
+                pendingCleanupVMIDs.removeValue(forKey: leaseID)
+                if var lease = leases[leaseID] {
+                    lease.completedAt = snapshot.now
+                    leases[leaseID] = lease
+                }
+            } catch {
+                // Keep in pendingCleanupVMIDs for the next enforcement pass.
+            }
+        }
+
         let reasons = snapshot.activeProtectionReasons()
         guard !reasons.isEmpty else { return [] }
 
@@ -500,6 +529,7 @@ actor LeaseManager {
             }
         }
 
+        pendingCleanupVMIDs.removeValue(forKey: leaseID)
         lease.status = completedNormally ? .completed : .terminated
         lease.completedAt = timestamp
         if let reason {

@@ -124,25 +124,57 @@ final class HardwareAttestationService: @unchecked Sendable {
         }
 
         // Re-check disk after acquiring the cross-process lock so concurrent first-run
-        // processes converge on the same persisted identity key.
-        if fm.fileExists(atPath: keyFileURL.path),
-           let data = try? Data(contentsOf: keyFileURL),
-           let envelope = try? JSONDecoder().decode(StoredKeyEnvelope.self, from: data),
-           let raw = Data(base64Encoded: envelope.dataRepresentationBase64) {
+        // processes converge on the same persisted identity key. If an identity file
+        // already exists, never overwrite it on read/decode/restore failure.
+        if fm.fileExists(atPath: keyFileURL.path) {
+            let data: Data
+            do {
+                data = try Data(contentsOf: keyFileURL)
+            } catch {
+                throw HardwareAttestationError.keyGenerationFailed(
+                    "Failed to read existing attestation identity at '\(keyFileURL.path)': \(error.localizedDescription)"
+                )
+            }
+            let envelope: StoredKeyEnvelope
+            do {
+                envelope = try JSONDecoder().decode(StoredKeyEnvelope.self, from: data)
+            } catch {
+                throw HardwareAttestationError.keyGenerationFailed(
+                    "Failed to decode existing attestation identity at '\(keyFileURL.path)': \(error.localizedDescription)"
+                )
+            }
+            guard let raw = Data(base64Encoded: envelope.dataRepresentationBase64) else {
+                throw HardwareAttestationError.keyGenerationFailed(
+                    "Corrupted base64 key representation in '\(keyFileURL.path)'"
+                )
+            }
             switch envelope.backing {
             case .secureEnclave:
-                if !forceSoftwareFallback,
-                   SecureEnclave.isAvailable,
-                   let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: raw) {
+                guard !forceSoftwareFallback, SecureEnclave.isAvailable else {
+                    throw HardwareAttestationError.keyGenerationFailed(
+                        "Existing identity at '\(keyFileURL.path)' requires Apple Secure Enclave, which is unavailable in this environment"
+                    )
+                }
+                do {
+                    let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: raw)
                     let loaded = KeyKind.secureEnclave(key)
                     cachedKey = loaded
                     return loaded
+                } catch {
+                    throw HardwareAttestationError.keyGenerationFailed(
+                        "Failed to restore Secure Enclave key from '\(keyFileURL.path)': \(error.localizedDescription)"
+                    )
                 }
             case .softwareFallback:
-                if let key = try? P256.Signing.PrivateKey(rawRepresentation: raw) {
+                do {
+                    let key = try P256.Signing.PrivateKey(rawRepresentation: raw)
                     let loaded = KeyKind.software(key)
                     cachedKey = loaded
                     return loaded
+                } catch {
+                    throw HardwareAttestationError.keyGenerationFailed(
+                        "Failed to restore software key from '\(keyFileURL.path)': \(error.localizedDescription)"
+                    )
                 }
             }
         }

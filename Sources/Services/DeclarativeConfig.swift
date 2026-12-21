@@ -70,18 +70,33 @@ struct DeclarativeConfig: Codable, Equatable {
         egressTunnel = try container.decodeIfPresent(EgressTunnelConfig.self, forKey: .egressTunnel)
     }
 
-    /// Resolves the effective VM network policy from optional `compute` / `egress_tunnel` sections.
-    func resolvedVMNetworkPolicy() throws -> VMNetworkPolicy {
-        let tunnel = compute?.egressTunnel ?? egressTunnel
-        let mode: VMNetworkMode
-        if let configuredMode = compute?.networkMode {
-            mode = configuredMode
-        } else if tunnel != nil {
-            mode = .egressTunnel
+    /// Resolves the effective VM network policy from optional `compute` / `egress_tunnel` sections,
+    /// inheriting omitted network fields from `current` before applying defaults.
+    func resolvedVMNetworkPolicy(inheriting current: ComputeSettings? = nil) throws -> VMNetworkPolicy {
+        let explicitTunnel = compute?.egressTunnel ?? egressTunnel
+        let explicitMode = compute?.networkMode
+
+        let effectiveTunnel: EgressTunnelConfig?
+        let effectiveMode: VMNetworkMode
+
+        if let explicitMode {
+            effectiveMode = explicitMode
+            effectiveTunnel = explicitMode == .egressTunnel ? (explicitTunnel ?? current?.egressTunnel) : explicitTunnel
+        } else if let explicitTunnel {
+            effectiveMode = .egressTunnel
+            effectiveTunnel = explicitTunnel
+        } else if let inheritedMode = current?.networkMode {
+            effectiveMode = inheritedMode
+            effectiveTunnel = current?.egressTunnel
+        } else if let inheritedTunnel = current?.egressTunnel {
+            effectiveMode = .egressTunnel
+            effectiveTunnel = inheritedTunnel
         } else {
-            mode = .isolated
+            effectiveMode = .isolated
+            effectiveTunnel = nil
         }
-        let policy = VMNetworkPolicy(mode: mode, egressTunnel: tunnel)
+
+        let policy = VMNetworkPolicy(mode: effectiveMode, egressTunnel: effectiveTunnel)
         try policy.validate()
         return policy
     }
@@ -369,7 +384,7 @@ struct DeclarativeConfig: Codable, Equatable {
             }
         }
         if compute != nil || egressTunnel != nil {
-            let resolvedPolicy = try resolvedVMNetworkPolicy()
+            let resolvedPolicy = try resolvedVMNetworkPolicy(inheriting: current.compute)
             let maxSlots = compute?.maxVMSlots ?? current.compute?.maxVMSlots
             if let maxSlots, !(0...MacOSVMConstants.maxConcurrentMacOSVMs).contains(maxSlots) {
                 throw DeclarativeConfigError.invalid(
@@ -379,7 +394,7 @@ struct DeclarativeConfig: Codable, Equatable {
             result.compute = ComputeSettings(
                 operatingMode: compute?.operatingMode ?? current.compute?.operatingMode,
                 maxVMSlots: maxSlots,
-                networkMode: compute?.networkMode ?? resolvedPolicy.mode,
+                networkMode: resolvedPolicy.mode,
                 egressTunnel: resolvedPolicy.egressTunnel
             )
         }

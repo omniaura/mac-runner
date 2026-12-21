@@ -124,7 +124,7 @@ enum HardwareProbeService {
 
         let hardwareMaxSlots = isAppleSilicon ? MacOSVMConstants.maxConcurrentMacOSVMs : 0
         let maxSlots = configuredMaxVMSlots.map { min(max(0, $0), hardwareMaxSlots) } ?? hardwareMaxSlots
-        let clampedActive = min(max(0, activeVMSlots), maxSlots)
+        let clampedActive = min(max(0, activeVMSlots), hardwareMaxSlots)
         let availableSlots = max(0, maxSlots - clampedActive)
 
         let fingerprintInput = [

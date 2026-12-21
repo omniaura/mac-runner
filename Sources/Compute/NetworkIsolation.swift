@@ -400,10 +400,24 @@ actor NetworkIsolationService {
 
         // 3. Load the per-VM anchor ruleset.
         let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
-        let loadResult = try executor.runPfctl(arguments: ["-a", anchor, "-f", "-"], stdin: rules)
+        let loadResult: (exitCode: Int32, output: String)
+        do {
+            loadResult = try executor.runPfctl(arguments: ["-a", anchor, "-f", "-"], stdin: rules)
+        } catch {
+            if let token {
+                let release = try? executor.runPfctl(arguments: ["-X", token], stdin: nil)
+                if release?.exitCode != 0 {
+                    pfEnableTokens[vmID] = token
+                }
+            }
+            throw error
+        }
         guard loadResult.exitCode == 0 else {
             if let token {
-                _ = try? executor.runPfctl(arguments: ["-X", token], stdin: nil)
+                let release = try? executor.runPfctl(arguments: ["-X", token], stdin: nil)
+                if release?.exitCode != 0 {
+                    pfEnableTokens[vmID] = token
+                }
             }
             throw MacOSVMError.networkIsolationFailed(
                 "pfctl failed (exit \(loadResult.exitCode)): \(loadResult.output.trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -418,20 +432,38 @@ actor NetworkIsolationService {
     }
 
     /// Flushes `pf` anchor rules and releases the `pfctl -E` reference token when a VM stops or is destroyed.
+    /// Preserves pending state if either `pfctl` call fails so cleanup remains retryable.
     func removePolicy(for vmID: UUID, dryRun: Bool = false) throws {
-        let previous = activePolicies.removeValue(forKey: vmID)
-        let token = pfEnableTokens.removeValue(forKey: vmID)
-        guard let previous, previous.mode != .none, !dryRun else { return }
+        let previous = activePolicies[vmID]
+        let token = pfEnableTokens[vmID]
 
-        let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
-        let result = try executor.runPfctl(arguments: ["-a", anchor, "-F", "all"], stdin: nil)
-        if let token {
-            _ = try? executor.runPfctl(arguments: ["-X", token], stdin: nil)
+        if dryRun {
+            activePolicies.removeValue(forKey: vmID)
+            pfEnableTokens.removeValue(forKey: vmID)
+            return
         }
-        guard result.exitCode == 0 else {
-            throw MacOSVMError.networkIsolationFailed(
-                "pfctl flush failed (exit \(result.exitCode)): \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
-            )
+
+        if let previous, previous.mode != .none {
+            let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
+            let result = try executor.runPfctl(arguments: ["-a", anchor, "-F", "all"], stdin: nil)
+            guard result.exitCode == 0 else {
+                throw MacOSVMError.networkIsolationFailed(
+                    "pfctl flush failed (exit \(result.exitCode)): \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+                )
+            }
+            activePolicies.removeValue(forKey: vmID)
+        } else {
+            activePolicies.removeValue(forKey: vmID)
+        }
+
+        if let token {
+            let releaseResult = try executor.runPfctl(arguments: ["-X", token], stdin: nil)
+            guard releaseResult.exitCode == 0 else {
+                throw MacOSVMError.networkIsolationFailed(
+                    "pfctl -X token release failed (exit \(releaseResult.exitCode)): \(releaseResult.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+                )
+            }
+            pfEnableTokens.removeValue(forKey: vmID)
         }
     }
 

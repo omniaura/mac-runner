@@ -281,9 +281,24 @@ class RunnerManager: ObservableObject {
             availableUpdate = nil
         }
         saveConfiguration()
+        syncComputeNodeSettings()
         refreshUpdateStatusMessage()
         if loginChanged {
             syncLoginItem()
+        }
+    }
+
+    /// Synchronizes live `ComputeNode` slot limits and operating mode when `currentSettings` changes
+    /// without recreating the underlying `MacOSVMManager` or losing active VM handles.
+    private func syncComputeNodeSettings() {
+        let maxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        let mode = currentSettings.compute?.effectiveOperatingMode ?? .dedicated
+        let snapshot = hostProtectionSnapshot()
+        vmSlotSummary = MacOSVMManager.readPersistedSlotSummary(maxSlots: maxSlots)
+        Task { [computeNode] in
+            await computeNode.vmManager.setMaxConcurrentVMs(maxSlots)
+            await computeNode.leaseManager.setOperatingMode(mode)
+            await computeNode.leaseManager.updateProtectionSnapshot(snapshot)
         }
     }
 
@@ -1349,6 +1364,7 @@ class RunnerManager: ObservableObject {
         if merged.settings != currentSettings {
             objectWillChange.send()
             currentSettings = merged.settings
+            syncComputeNodeSettings()
         }
         if merged.runners != runners {
             runners = merged.runners

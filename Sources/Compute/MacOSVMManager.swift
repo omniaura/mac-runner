@@ -12,12 +12,14 @@ actor MacOSVMManager {
     private let cloneManager: APFSCloneManager
     private let networkIsolation: NetworkIsolationService
     private let registryURL: URL
-    private let maxConcurrentVMs: Int
+    private var maxConcurrentVMs: Int
     private let applyNetworkRulesDryRun: Bool
     private let hostPhysicalCPUs: Int
     private let hostMemoryBytes: UInt64
 
     private var instances: [UUID: VMInstance] = [:]
+    /// Monotonic per-VM lifecycle epoch to prevent stale async stop/start completions from clobbering newer transitions.
+    private var lifecycleEpoch: [UUID: UInt64] = [:]
 
     init(
         driver: any MacOSVMDriver = VirtualizationFrameworkVMDriver(),
@@ -75,6 +77,10 @@ actor MacOSVMManager {
         )
     }
 
+    func setMaxConcurrentVMs(_ limit: Int) {
+        maxConcurrentVMs = min(max(0, limit), MacOSVMConstants.maxConcurrentMacOSVMs)
+    }
+
     func metrics(for id: UUID) async -> VMResourceMetrics? {
         await driver.metrics(for: id)
     }
@@ -120,7 +126,7 @@ actor MacOSVMManager {
         )
 
         instances[vmID] = instance
-        try persistRegistry()
+        try persistRegistry(upserting: instance)
         return instance
     }
 
@@ -142,11 +148,25 @@ actor MacOSVMManager {
 
         try instance.profile.validate(hostPhysicalCPUs: hostPhysicalCPUs, hostMemoryBytes: hostMemoryBytes)
 
+        let previousState = instance.state
+        let previousOwnerPID = instance.ownerPID
+        let epoch = bumpEpoch(for: instance.id)
+
         instance.state = .starting
         instance.ownerPID = getpid()
         instance.lastError = nil
         instances[instance.id] = instance
-        try persistRegistry()
+
+        do {
+            try persistRegistry(upserting: instance)
+        } catch {
+            // Roll back initial .starting reservation if registry write fails before boot begins.
+            instance.state = previousState
+            instance.ownerPID = previousOwnerPID
+            instance.lastError = error.localizedDescription
+            instances[instance.id] = instance
+            throw error
+        }
 
         var policyApplied = false
         var driverStarted = false
@@ -159,8 +179,10 @@ actor MacOSVMManager {
             )
             policyApplied = true
 
-            // Re-check actor state after suspension to guard against concurrent mutation.
-            guard let currentAfterPolicy = instances[instance.id], currentAfterPolicy.state == .starting else {
+            // Re-check actor state & epoch after suspension to guard against concurrent mutation.
+            guard lifecycleEpoch[instance.id] == epoch,
+                  let currentAfterPolicy = instances[instance.id],
+                  currentAfterPolicy.state == .starting else {
                 try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
                 throw MacOSVMError.invalidStateTransition(
                     name: instance.name,
@@ -172,8 +194,10 @@ actor MacOSVMManager {
             try await driver.startVM(instance)
             driverStarted = true
 
-            // Re-check actor state after driver boot suspension.
-            guard var currentAfterBoot = instances[instance.id], currentAfterBoot.state == .starting else {
+            // Re-check actor state & epoch after driver boot suspension.
+            guard lifecycleEpoch[instance.id] == epoch,
+                  var currentAfterBoot = instances[instance.id],
+                  currentAfterBoot.state == .starting else {
                 try? await driver.stopVM(id: instance.id, force: true, gracefulTimeout: 5)
                 try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
                 throw MacOSVMError.invalidStateTransition(
@@ -191,7 +215,7 @@ actor MacOSVMManager {
             instances[instance.id] = currentAfterBoot
 
             do {
-                try persistRegistry()
+                try persistRegistry(upserting: currentAfterBoot)
                 return currentAfterBoot
             } catch let persistError {
                 // Guest is already running: attempt clean rollback before releasing slot/policy.
@@ -202,7 +226,7 @@ actor MacOSVMManager {
                     currentAfterBoot.ownerPID = nil
                     currentAfterBoot.lastError = persistError.localizedDescription
                     instances[instance.id] = currentAfterBoot
-                    try? persistRegistry()
+                    try? persistRegistry(upserting: currentAfterBoot)
                 } catch let rollbackError {
                     // Shutdown failed: retain isolation and slot accounting so caller can retry stop.
                     currentAfterBoot.state = .stopping
@@ -213,15 +237,17 @@ actor MacOSVMManager {
             }
         } catch {
             if !driverStarted {
-                if policyApplied {
+                if policyApplied && lifecycleEpoch[instance.id] == epoch {
                     try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
                 }
-                if var latest = instances[instance.id], latest.state == .starting {
+                if lifecycleEpoch[instance.id] == epoch,
+                   var latest = instances[instance.id],
+                   latest.state == .starting {
                     latest.state = .failed
                     latest.ownerPID = nil
                     latest.lastError = error.localizedDescription
                     instances[instance.id] = latest
-                    try? persistRegistry()
+                    try? persistRegistry(upserting: latest)
                 }
             }
             throw error
@@ -229,7 +255,7 @@ actor MacOSVMManager {
     }
 
     /// Stops a running (or retryable stopping) VM cleanly or via force-kill,
-    /// removing its `pf` network rules only after shutdown succeeds.
+    /// removing its `pf` network rules only after shutdown succeeds and epoch still matches.
     @discardableResult
     func stopVM(
         namedOrID identifier: String,
@@ -251,29 +277,67 @@ actor MacOSVMManager {
 
         try ensureNotOwnedByOtherLiveProcess(instance)
 
+        let epoch = bumpEpoch(for: instance.id)
         instance.state = .stopping
         instances[instance.id] = instance
-        try persistRegistry()
+        try persistRegistry(upserting: instance)
 
         do {
             try await driver.stopVM(id: instance.id, force: force, gracefulTimeout: gracefulTimeout)
         } catch {
-            // Preserve isolation policy and `.stopping` slot accounting so stop/destroy can be retried.
-            instance.lastError = error.localizedDescription
-            instances[instance.id] = instance
-            try? persistRegistry()
+            if lifecycleEpoch[instance.id] == epoch, var current = instances[instance.id] {
+                // Preserve isolation policy and `.stopping` slot accounting so stop/destroy can be retried.
+                current.lastError = error.localizedDescription
+                instances[instance.id] = current
+                try? persistRegistry(upserting: current)
+            }
             throw error
         }
 
-        try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+        // Guard against a concurrent start taking over while driver.stopVM was suspended.
+        guard lifecycleEpoch[instance.id] == epoch,
+              var current = instances[instance.id],
+              current.state == .stopping else {
+            throw MacOSVMError.invalidStateTransition(
+                name: instance.name,
+                from: instances[instance.id]?.state ?? .destroyed,
+                action: "stop"
+            )
+        }
 
-        instance.state = .stopped
-        instance.ownerPID = nil
-        instance.stoppedAt = Date()
-        instance.lastError = nil
-        instances[instance.id] = instance
-        try persistRegistry()
-        return instance
+        try await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+
+        current.state = .stopped
+        current.ownerPID = nil
+        current.stoppedAt = Date()
+        current.lastError = nil
+        instances[instance.id] = current
+        try persistRegistry(upserting: current)
+        return current
+    }
+
+    /// Checks whether the native driver still reports `id` as running; if the guest exited
+    /// on its own, cleans up its `pf` policy and reconciles the registry to `.stopped`.
+    @discardableResult
+    func reconcileRunningState(for id: UUID) async -> VMInstance? {
+        guard var current = instances[id], current.state == .running else {
+            return instances[id]
+        }
+        let stillRunning = await driver.isRunning(id: id)
+        if stillRunning {
+            return current
+        }
+        let epoch = lifecycleEpoch[id]
+        try? await networkIsolation.removePolicy(for: id, dryRun: applyNetworkRulesDryRun)
+        guard lifecycleEpoch[id] == epoch, instances[id]?.state == .running else {
+            return instances[id]
+        }
+        current.state = .stopped
+        current.ownerPID = nil
+        current.stoppedAt = Date()
+        instances[id] = current
+        try? persistRegistry(upserting: current)
+        return current
     }
 
     /// Stops (if running), wipes the ephemeral APFS clone workspace, and removes the VM from registry.
@@ -290,7 +354,7 @@ actor MacOSVMManager {
         if instance.state.occupiesHardwareSlot {
             _ = try await stopVM(namedOrID: instance.id.uuidString, force: force)
         } else {
-            try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+            try await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
         }
 
         if instance.profile.securityPolicy.wipeEphemeralDiskOnTeardown {
@@ -298,7 +362,13 @@ actor MacOSVMManager {
         }
 
         instances.removeValue(forKey: instance.id)
-        try persistRegistry()
+        try persistRegistry(removing: instance.id)
+    }
+
+    private func bumpEpoch(for id: UUID) -> UInt64 {
+        let next = (lifecycleEpoch[id] ?? 0) &+ 1
+        lifecycleEpoch[id] = next
+        return next
     }
 
     private func ensureNotOwnedByOtherLiveProcess(_ instance: VMInstance) throws {
@@ -325,13 +395,39 @@ actor MacOSVMManager {
 
     // MARK: - Persistence
 
-    private func persistRegistry() throws {
+    /// Process-locked read/modify/write persistence so concurrent CLI and GUI `MacOSVMManager`
+    /// instances never clobber each other's VM records.
+    private func persistRegistry(upserting: VMInstance? = nil, removing: UUID? = nil) throws {
         let dir = registryURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let lockPath = dir.appendingPathComponent("registry.lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else {
+            throw MacOSVMError.driverError("Failed to open VM registry lock file at '\(lockPath)'")
+        }
+        defer {
+            flock(fd, LOCK_UN)
+            close(fd)
+        }
+        guard flock(fd, LOCK_EX) == 0 else {
+            throw MacOSVMError.driverError("Failed to acquire VM registry lock at '\(lockPath)'")
+        }
+
+        var merged = Self.loadRegistry(from: registryURL)
+        if let upserting {
+            merged[upserting.id] = upserting
+        }
+        if let removing {
+            merged.removeValue(forKey: removing)
+        }
+        // Keep in-memory dictionary synchronized with other processes' records too.
+        instances = merged
+
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(Array(instances.values))
+        let data = try encoder.encode(Array(merged.values))
         try data.write(to: registryURL, options: .atomic)
     }
 

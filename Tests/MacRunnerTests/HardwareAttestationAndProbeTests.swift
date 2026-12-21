@@ -37,6 +37,15 @@ final class HardwareAttestationAndProbeTests: XCTestCase {
         let service2 = HardwareAttestationService(storageDirectory: tempDir, forceSoftwareFallback: true)
         XCTAssertEqual(try service1.nodeID(), try service2.nodeID())
         XCTAssertEqual(try service1.publicKeyBase64(), try service2.publicKeyBase64())
+
+        // Corrupting an existing identity file must throw instead of silently overwriting it
+        let corruptDir = tempDir.appendingPathComponent("corrupt-id", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let corruptFile = corruptDir.appendingPathComponent("identity-key.json")
+        try Data("not-json".utf8).write(to: corruptFile)
+        let corruptService = HardwareAttestationService(storageDirectory: corruptDir, forceSoftwareFallback: true)
+        XCTAssertThrowsError(try corruptService.nodeID())
+        XCTAssertEqual(try String(contentsOf: corruptFile, encoding: .utf8), "not-json")
     }
 
     func testProbeCapabilitiesAndDeterministicBenchmarkJSONContract() async throws {

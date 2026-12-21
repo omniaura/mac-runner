@@ -1368,7 +1368,8 @@ enum CLIHandler {
         }
 
         while !stopRequested {
-            guard let current = await manager.vm(id: vmID), current.state == .running else {
+            guard let current = await manager.reconcileRunningState(for: vmID), current.state == .running else {
+                print("VM '\(name)' exited.")
                 break
             }
             try? await Task.sleep(for: .milliseconds(500))
@@ -1376,8 +1377,19 @@ enum CLIHandler {
 
         if stopRequested {
             print("\nStopping VM '\(name)'...")
-            _ = try? await manager.stopVM(namedOrID: vmID.uuidString, force: false)
-            print("VM '\(name)' stopped.")
+            do {
+                _ = try await manager.stopVM(namedOrID: vmID.uuidString, force: false)
+                print("VM '\(name)' stopped.")
+            } catch {
+                print("Graceful stop failed for VM '\(name)': \(error.localizedDescription). Attempting force-stop...")
+                do {
+                    _ = try await manager.stopVM(namedOrID: vmID.uuidString, force: true)
+                    print("VM '\(name)' force-stopped.")
+                } catch let forceError {
+                    print("Error: failed to stop VM '\(name)': \(forceError.localizedDescription)")
+                    exitCode = 1
+                }
+            }
         }
     }
 }

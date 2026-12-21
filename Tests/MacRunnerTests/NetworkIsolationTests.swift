@@ -161,6 +161,18 @@ final class NetworkIsolationTests: XCTestCase {
         XCTAssertEqual(exported.compute?.operatingMode, .idleOnly)
         XCTAssertEqual(exported.compute?.egressTunnel?.interfaceName, "wg0")
 
+        // Applying only max-vm-slots preserves existing egress_tunnel & networkMode
+        let slotOnlyYaml = """
+        version: 1
+        compute:
+          max-vm-slots: 1
+        runners: []
+        """
+        let updated = try DeclarativeConfig.parse(slotOnlyYaml).resolvedSettings(resolved)
+        XCTAssertEqual(updated.compute?.maxVMSlots, 1)
+        XCTAssertEqual(updated.compute?.networkMode, .egressTunnel)
+        XCTAssertEqual(updated.compute?.egressTunnel?.interfaceName, "wg0")
+
         // Rejects > 2 max-vm-slots
         let invalidSlots = """
         version: 1
