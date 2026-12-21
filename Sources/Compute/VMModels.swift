@@ -238,6 +238,7 @@ struct VMInstance: Identifiable, Codable, Sendable, Equatable {
     var startedAt: Date?
     var stoppedAt: Date?
     var leaseID: UUID?
+    var ownerPID: Int32?
     var lastError: String?
 
     init(
@@ -253,6 +254,7 @@ struct VMInstance: Identifiable, Codable, Sendable, Equatable {
         startedAt: Date? = nil,
         stoppedAt: Date? = nil,
         leaseID: UUID? = nil,
+        ownerPID: Int32? = nil,
         lastError: String? = nil
     ) {
         self.id = id
@@ -267,6 +269,7 @@ struct VMInstance: Identifiable, Codable, Sendable, Equatable {
         self.startedAt = startedAt
         self.stoppedAt = stoppedAt
         self.leaseID = leaseID
+        self.ownerPID = ownerPID
         self.lastError = lastError
     }
 }
@@ -299,6 +302,7 @@ enum MacOSVMError: LocalizedError, Equatable {
     case cleanupFailed(path: String, reason: String)
     case driverError(String)
     case networkIsolationFailed(String)
+    case foreignProcessOwner(name: String, ownerPID: Int32)
 
     var errorDescription: String? {
         switch self {
@@ -330,6 +334,8 @@ enum MacOSVMError: LocalizedError, Equatable {
             return "VM driver error: \(msg)"
         case .networkIsolationFailed(let msg):
             return "Network isolation failed: \(msg)"
+        case .foreignProcessOwner(let name, let ownerPID):
+            return "VM '\(name)' is currently owned by active process PID \(ownerPID); stop it from the owning process first"
         }
     }
 }

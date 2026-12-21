@@ -40,6 +40,19 @@ class RunnerManager: ObservableObject {
     @Published private(set) var pendingAutoPauses: [UUID: AutoPauseReason] = [:]
     /// Live summary of isolated macOS VM slots (0..2 on Apple Silicon).
     @Published private(set) var vmSlotSummary: VMSlotSummary = MacOSVMManager.readPersistedSlotSummary()
+    /// Explicit host-level manual pause flag set by `pauseAll()` and cleared by `resumeAll()`.
+    @Published private(set) var isHostManuallyPaused = false
+    /// In-process compute-node facade whose `LeaseManager` receives live host protection snapshots.
+    private(set) lazy var computeNode: ComputeNode = {
+        let maxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        let mode = currentSettings.compute?.effectiveOperatingMode ?? .dedicated
+        let vmManager = MacOSVMManager(maxConcurrentVMs: maxSlots)
+        return ComputeNode(
+            vmManager: vmManager,
+            operatingMode: mode,
+            initialProtection: hostProtectionSnapshot()
+        )
+    }()
 
     private let configService = ConfigService()
     private let ghService = GHCLIService.shared
@@ -928,6 +941,7 @@ class RunnerManager: ObservableObject {
     ///
     /// - Throws: RunnerError if stopping any runner fails
     func pauseAll() async throws {
+        isHostManuallyPaused = true
         for runner in runners where runner.status == .running {
             try await stopRunner(runner.id)
             if let index = runners.firstIndex(where: { $0.id == runner.id }) {
@@ -935,6 +949,11 @@ class RunnerManager: ObservableObject {
             }
         }
         saveConfiguration()
+        let snapshot = hostProtectionSnapshot()
+        Task { [computeNode] in
+            await computeNode.leaseManager.updateProtectionSnapshot(snapshot)
+            _ = try? await computeNode.leaseManager.enforceHostProtections(snapshot, terminateDrainingImmediately: false)
+        }
     }
 
     /// Resume all paused runners.
@@ -943,8 +962,13 @@ class RunnerManager: ObservableObject {
     ///
     /// - Throws: RunnerError if starting any runner fails
     func resumeAll() async throws {
+        isHostManuallyPaused = false
         for runner in runners where runner.status == .paused {
             try await startRunner(runner.id)
+        }
+        let snapshot = hostProtectionSnapshot()
+        Task { [computeNode] in
+            await computeNode.leaseManager.updateProtectionSnapshot(snapshot)
         }
     }
 
@@ -1163,9 +1187,8 @@ class RunnerManager: ObservableObject {
 
     /// Captures current host protection signals for `ComputeNode` / `LeaseManager` admission checks.
     func hostProtectionSnapshot(now: Date = Date()) -> HostProtectionSnapshot {
-        let allPaused = !runners.isEmpty && runners.allSatisfy { $0.status == .paused }
-        return HostProtectionSnapshot(
-            isManuallyPaused: allPaused,
+        HostProtectionSnapshot(
+            isManuallyPaused: isHostManuallyPaused,
             settings: currentSettings,
             powerState: powerState,
             availableDiskBytes: diskCleanupService.availableDiskBytes(),
@@ -1178,7 +1201,11 @@ class RunnerManager: ObservableObject {
     /// few minutes (or when `measureDisk` is set, which also waits for it).
     /// Sampling runs off the main actor with timeouts; the status poll doesn't wait for it.
     func refreshResourceUsage(now: Date = Date(), measureDisk: Bool = false) async {
-        vmSlotSummary = MacOSVMManager.readPersistedSlotSummary()
+        let configuredMaxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        vmSlotSummary = MacOSVMManager.readPersistedSlotSummary(maxSlots: configuredMaxSlots)
+        let protection = hostProtectionSnapshot(now: now)
+        await computeNode.leaseManager.updateProtectionSnapshot(protection)
+        _ = try? await computeNode.leaseManager.enforceHostProtections(protection, terminateDrainingImmediately: false)
         guard !isSamplingResources else { return }
         isSamplingResources = true
         defer { isSamplingResources = false }

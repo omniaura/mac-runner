@@ -327,6 +327,36 @@ enum IsolationMode: Codable, Sendable, Equatable {
     }
 }
 
+struct ComputeSettings: Codable, Sendable, Equatable {
+    var operatingMode: NodeOperatingMode?
+    var maxVMSlots: Int?
+    var networkMode: VMNetworkMode?
+    var egressTunnel: EgressTunnelConfig?
+
+    var effectiveOperatingMode: NodeOperatingMode {
+        operatingMode ?? .dedicated
+    }
+
+    var effectiveMaxVMSlots: Int {
+        let raw = maxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        return min(max(0, raw), MacOSVMConstants.maxConcurrentMacOSVMs)
+    }
+
+    func effectiveNetworkPolicy() throws -> VMNetworkPolicy {
+        let mode: VMNetworkMode
+        if let networkMode {
+            mode = networkMode
+        } else if egressTunnel != nil {
+            mode = .egressTunnel
+        } else {
+            mode = .isolated
+        }
+        let policy = VMNetworkPolicy(mode: mode, egressTunnel: egressTunnel)
+        try policy.validate()
+        return policy
+    }
+}
+
 struct AppSettings: Codable, Sendable, Equatable {
     var startOnLogin: Bool
     var pauseOnBattery: Bool
@@ -343,6 +373,7 @@ struct AppSettings: Codable, Sendable, Equatable {
     var minimumFreeDiskSpaceGB: Int
     var openFileLimit: Int
     var resourceAlerts: ResourceAlertSettings
+    var compute: ComputeSettings?
 
     static let `default` = AppSettings(
         startOnLogin: false,
@@ -358,7 +389,8 @@ struct AppSettings: Codable, Sendable, Equatable {
         automaticDiskCleanupEnabled: false,
         minimumFreeDiskSpaceGB: 100,
         openFileLimit: ResourceLimits.defaultOpenFileLimit,
-        resourceAlerts: .default
+        resourceAlerts: .default,
+        compute: nil
     )
 
     static let defaultBatteryPauseThreshold = 20
@@ -382,7 +414,8 @@ struct AppSettings: Codable, Sendable, Equatable {
         automaticDiskCleanupEnabled: Bool = false,
         minimumFreeDiskSpaceGB: Int = 100,
         openFileLimit: Int = ResourceLimits.defaultOpenFileLimit,
-        resourceAlerts: ResourceAlertSettings = .default
+        resourceAlerts: ResourceAlertSettings = .default,
+        compute: ComputeSettings? = nil
     ) {
         self.startOnLogin = startOnLogin
         self.pauseOnBattery = pauseOnBattery
@@ -398,6 +431,7 @@ struct AppSettings: Codable, Sendable, Equatable {
         self.minimumFreeDiskSpaceGB = max(1, minimumFreeDiskSpaceGB)
         self.openFileLimit = ResourceLimits.normalizedOpenFileLimit(openFileLimit) ?? ResourceLimits.defaultOpenFileLimit
         self.resourceAlerts = resourceAlerts
+        self.compute = compute
     }
 
     init(from decoder: Decoder) throws {
@@ -420,6 +454,7 @@ struct AppSettings: Codable, Sendable, Equatable {
             try container.decodeIfPresent(Int.self, forKey: .openFileLimit)
         ) ?? ResourceLimits.defaultOpenFileLimit
         resourceAlerts = try container.decodeIfPresent(ResourceAlertSettings.self, forKey: .resourceAlerts) ?? .default
+        compute = try container.decodeIfPresent(ComputeSettings.self, forKey: .compute)
     }
 }
 

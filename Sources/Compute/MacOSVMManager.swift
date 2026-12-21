@@ -33,7 +33,7 @@ actor MacOSVMManager {
         self.cloneManager = cloneManager
         self.networkIsolation = networkIsolation
         self.registryURL = registryURL ?? cloneManager.rootDirectory.appendingPathComponent("registry.json")
-        self.maxConcurrentVMs = min(max(1, maxConcurrentVMs), MacOSVMConstants.maxConcurrentMacOSVMs)
+        self.maxConcurrentVMs = min(max(0, maxConcurrentVMs), MacOSVMConstants.maxConcurrentMacOSVMs)
         self.applyNetworkRulesDryRun = applyNetworkRulesDryRun
         self.hostPhysicalCPUs = hostPhysicalCPUs
         self.hostMemoryBytes = hostMemoryBytes
@@ -143,9 +143,13 @@ actor MacOSVMManager {
         try instance.profile.validate(hostPhysicalCPUs: hostPhysicalCPUs, hostMemoryBytes: hostMemoryBytes)
 
         instance.state = .starting
+        instance.ownerPID = getpid()
         instance.lastError = nil
         instances[instance.id] = instance
         try persistRegistry()
+
+        var policyApplied = false
+        var driverStarted = false
 
         do {
             try await networkIsolation.applyPolicy(
@@ -153,24 +157,79 @@ actor MacOSVMManager {
                 for: instance.id,
                 dryRun: applyNetworkRulesDryRun
             )
+            policyApplied = true
+
+            // Re-check actor state after suspension to guard against concurrent mutation.
+            guard let currentAfterPolicy = instances[instance.id], currentAfterPolicy.state == .starting else {
+                try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+                throw MacOSVMError.invalidStateTransition(
+                    name: instance.name,
+                    from: instances[instance.id]?.state ?? .destroyed,
+                    action: "start"
+                )
+            }
+
             try await driver.startVM(instance)
-            instance.state = .running
-            instance.startedAt = Date()
-            instance.stoppedAt = nil
-            instances[instance.id] = instance
-            try persistRegistry()
-            return instance
+            driverStarted = true
+
+            // Re-check actor state after driver boot suspension.
+            guard var currentAfterBoot = instances[instance.id], currentAfterBoot.state == .starting else {
+                try? await driver.stopVM(id: instance.id, force: true, gracefulTimeout: 5)
+                try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+                throw MacOSVMError.invalidStateTransition(
+                    name: instance.name,
+                    from: instances[instance.id]?.state ?? .destroyed,
+                    action: "start"
+                )
+            }
+
+            currentAfterBoot.state = .running
+            currentAfterBoot.ownerPID = getpid()
+            currentAfterBoot.startedAt = Date()
+            currentAfterBoot.stoppedAt = nil
+            currentAfterBoot.lastError = nil
+            instances[instance.id] = currentAfterBoot
+
+            do {
+                try persistRegistry()
+                return currentAfterBoot
+            } catch let persistError {
+                // Guest is already running: attempt clean rollback before releasing slot/policy.
+                do {
+                    try await driver.stopVM(id: instance.id, force: true, gracefulTimeout: 5)
+                    try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+                    currentAfterBoot.state = .failed
+                    currentAfterBoot.ownerPID = nil
+                    currentAfterBoot.lastError = persistError.localizedDescription
+                    instances[instance.id] = currentAfterBoot
+                    try? persistRegistry()
+                } catch let rollbackError {
+                    // Shutdown failed: retain isolation and slot accounting so caller can retry stop.
+                    currentAfterBoot.state = .stopping
+                    currentAfterBoot.lastError = "Registry save failed (\(persistError.localizedDescription)) and rollback stop failed (\(rollbackError.localizedDescription))"
+                    instances[instance.id] = currentAfterBoot
+                }
+                throw persistError
+            }
         } catch {
-            try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
-            instance.state = .failed
-            instance.lastError = error.localizedDescription
-            instances[instance.id] = instance
-            try? persistRegistry()
+            if !driverStarted {
+                if policyApplied {
+                    try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
+                }
+                if var latest = instances[instance.id], latest.state == .starting {
+                    latest.state = .failed
+                    latest.ownerPID = nil
+                    latest.lastError = error.localizedDescription
+                    instances[instance.id] = latest
+                    try? persistRegistry()
+                }
+            }
             throw error
         }
     }
 
-    /// Stops a running VM cleanly (or force-kills it) and removes its `pf` network rules.
+    /// Stops a running (or retryable stopping) VM cleanly or via force-kill,
+    /// removing its `pf` network rules only after shutdown succeeds.
     @discardableResult
     func stopVM(
         namedOrID identifier: String,
@@ -180,28 +239,38 @@ actor MacOSVMManager {
         guard var instance = vm(namedOrID: identifier) else {
             throw MacOSVMError.vmNotFound(identifier)
         }
-        guard instance.state == .running || instance.state == .starting else {
+        guard instance.state != .starting else {
+            throw MacOSVMError.invalidStateTransition(name: instance.name, from: .starting, action: "stop")
+        }
+        guard instance.state == .running || instance.state == .stopping else {
             if instance.state == .stopped || instance.state == .created {
                 return instance
             }
             throw MacOSVMError.invalidStateTransition(name: instance.name, from: instance.state, action: "stop")
         }
 
+        try ensureNotOwnedByOtherLiveProcess(instance)
+
         instance.state = .stopping
         instances[instance.id] = instance
         try persistRegistry()
 
-        defer {
-            Task { [networkIsolation, id = instance.id, dryRun = applyNetworkRulesDryRun] in
-                try? await networkIsolation.removePolicy(for: id, dryRun: dryRun)
-            }
+        do {
+            try await driver.stopVM(id: instance.id, force: force, gracefulTimeout: gracefulTimeout)
+        } catch {
+            // Preserve isolation policy and `.stopping` slot accounting so stop/destroy can be retried.
+            instance.lastError = error.localizedDescription
+            instances[instance.id] = instance
+            try? persistRegistry()
+            throw error
         }
 
-        try await driver.stopVM(id: instance.id, force: force, gracefulTimeout: gracefulTimeout)
         try? await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
 
         instance.state = .stopped
+        instance.ownerPID = nil
         instance.stoppedAt = Date()
+        instance.lastError = nil
         instances[instance.id] = instance
         try persistRegistry()
         return instance
@@ -212,6 +281,11 @@ actor MacOSVMManager {
         guard let instance = vm(namedOrID: identifier) else {
             throw MacOSVMError.vmNotFound(identifier)
         }
+        guard instance.state != .starting else {
+            throw MacOSVMError.invalidStateTransition(name: instance.name, from: .starting, action: "destroy")
+        }
+
+        try ensureNotOwnedByOtherLiveProcess(instance)
 
         if instance.state.occupiesHardwareSlot {
             _ = try await stopVM(namedOrID: instance.id.uuidString, force: force)
@@ -225,6 +299,22 @@ actor MacOSVMManager {
 
         instances.removeValue(forKey: instance.id)
         try persistRegistry()
+    }
+
+    private func ensureNotOwnedByOtherLiveProcess(_ instance: VMInstance) throws {
+        guard instance.state.occupiesHardwareSlot,
+              let ownerPID = instance.ownerPID,
+              ownerPID != getpid(),
+              Self.isProcessAlive(ownerPID) else {
+            return
+        }
+        throw MacOSVMError.foreignProcessOwner(name: instance.name, ownerPID: ownerPID)
+    }
+
+    private static func isProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
 
     /// Sweeps any orphaned VM directories left behind by crashes.

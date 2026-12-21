@@ -65,7 +65,11 @@ struct APFSCloneManager: Sendable {
         }
 
         var auxDestURL: URL?
-        if let auxTemplate = auxiliaryStorageTemplateURL, fm.fileExists(atPath: auxTemplate.path) {
+        if let auxTemplate = auxiliaryStorageTemplateURL {
+            guard fm.fileExists(atPath: auxTemplate.path) else {
+                try? fm.removeItem(at: workspaceDir)
+                throw MacOSVMError.invalidProfile("Auxiliary storage template not found at '\(auxTemplate.path)'")
+            }
             let destAux = workspaceDir.appendingPathComponent("auxiliary.img")
             do {
                 _ = try cloneItem(from: auxTemplate, to: destAux, forceFallbackCopy: forceFallbackCopy)

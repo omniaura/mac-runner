@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Where the node's P-256 attestation private key is stored.
@@ -96,7 +97,8 @@ final class HardwareAttestationService: @unchecked Sendable {
 
     // MARK: - Key Management
 
-    /// Loads the persisted key or generates a new one (preferring Apple Secure Enclave).
+    /// Loads the persisted key or generates a new one (preferring Apple Secure Enclave),
+    /// serialized across processes with an advisory `flock` lock file.
     private func loadOrCreateKey() throws -> KeyKind {
         lock.lock()
         defer { lock.unlock() }
@@ -106,6 +108,23 @@ final class HardwareAttestationService: @unchecked Sendable {
         }
 
         let fm = FileManager.default
+        try fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+
+        let lockFilePath = storageDirectory.appendingPathComponent("identity-key.lock").path
+        let lockFD = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+        guard lockFD >= 0 else {
+            throw HardwareAttestationError.keyGenerationFailed("Could not open lock file at '\(lockFilePath)'")
+        }
+        defer {
+            flock(lockFD, LOCK_UN)
+            close(lockFD)
+        }
+        if flock(lockFD, LOCK_EX) != 0 {
+            throw HardwareAttestationError.keyGenerationFailed("Could not acquire lock on '\(lockFilePath)'")
+        }
+
+        // Re-check disk after acquiring the cross-process lock so concurrent first-run
+        // processes converge on the same persisted identity key.
         if fm.fileExists(atPath: keyFileURL.path),
            let data = try? Data(contentsOf: keyFileURL),
            let envelope = try? JSONDecoder().decode(StoredKeyEnvelope.self, from: data),
@@ -157,7 +176,6 @@ final class HardwareAttestationService: @unchecked Sendable {
             )
         }
 
-        try fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         let encoded = try JSONEncoder().encode(envelope)
         try encoded.write(to: keyFileURL, options: .atomic)
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFileURL.path)

@@ -190,4 +190,37 @@ final class ComputeNodeLeaseTests: XCTestCase {
         XCTAssertEqual(slots.activeSlots, 0)
         XCTAssertEqual(slots.availableSlots, 2)
     }
+
+    func testDuplicateLeaseIDIsIdempotentAndDrainingCanBeEscalatedToImmediateTermination() async throws {
+        let (_, leaseManager) = makeManager()
+        let healthy = HostProtectionSnapshot(
+            settings: AppSettings(pauseOnBattery: true, batteryPauseThreshold: 20),
+            powerState: PowerState(isOnBattery: false, batteryLevel: 100),
+            availableDiskBytes: 300 * 1_073_741_824
+        )
+        let req = makeLeaseRequest(name: "idempotent-vm")
+        let (first, _) = try await leaseManager.requestLease(req, protection: healthy)
+        XCTAssertEqual(first.status, .active)
+
+        // Retrying the same leaseID returns the existing active lease without overwriting it
+        let (retry, retryReceipt) = try await leaseManager.requestLease(req, protection: healthy)
+        XCTAssertEqual(retry.status, .active)
+        XCTAssertEqual(retry.vmID, first.vmID)
+        XCTAssertTrue(LeaseReceipt.verify(retryReceipt))
+
+        // First enforce transitions active -> draining
+        let lowBattery = HostProtectionSnapshot(
+            settings: AppSettings(pauseOnBattery: true, batteryPauseThreshold: 20),
+            powerState: PowerState(isOnBattery: true, batteryLevel: 10)
+        )
+        let drainReceipts = try await leaseManager.enforceHostProtections(lowBattery, terminateDrainingImmediately: false)
+        XCTAssertEqual(drainReceipts.count, 1)
+        XCTAssertEqual(drainReceipts[0].payload.status, .draining)
+
+        // Escalating with terminateDrainingImmediately: true terminates the already-draining lease
+        let termReceipts = try await leaseManager.enforceHostProtections(lowBattery, terminateDrainingImmediately: true)
+        XCTAssertEqual(termReceipts.count, 1)
+        XCTAssertEqual(termReceipts[0].payload.status, .terminated)
+        XCTAssertTrue(LeaseReceipt.verify(termReceipts[0]))
+    }
 }

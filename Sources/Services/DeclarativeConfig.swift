@@ -346,26 +346,42 @@ struct DeclarativeConfig: Codable, Equatable {
 
     /// Settings with the file's overrides applied.
     func resolvedSettings(_ current: AppSettings) throws -> AppSettings {
-        guard let settings else { return current }
         var result = current
-        if let isolation = settings.isolation {
-            result.isolationMode = try Self.isolation(isolation, context: "settings") ?? IsolationMode.none
-        }
-        if let quietHours = settings.quietHours {
-            let resolved = try quietHours.resolved()
-            // Globally, "never" just means off; keep an existing off window's times.
-            if resolved.enabled || current.quietHours?.enabled == true {
-                result.quietHours = resolved
+        if let settings {
+            if let isolation = settings.isolation {
+                result.isolationMode = try Self.isolation(isolation, context: "settings") ?? IsolationMode.none
+            }
+            if let quietHours = settings.quietHours {
+                let resolved = try quietHours.resolved()
+                // Globally, "never" just means off; keep an existing off window's times.
+                if resolved.enabled || current.quietHours?.enabled == true {
+                    result.quietHours = resolved
+                }
+            }
+            if let pauseOnBattery = settings.pauseOnBattery {
+                result.pauseOnBattery = pauseOnBattery
+            }
+            if let threshold = settings.batteryThreshold {
+                guard AppSettings.batteryPauseThresholdRange.contains(threshold) else {
+                    throw DeclarativeConfigError.invalid("settings: battery-threshold must be 5-95")
+                }
+                result.batteryPauseThreshold = threshold
             }
         }
-        if let pauseOnBattery = settings.pauseOnBattery {
-            result.pauseOnBattery = pauseOnBattery
-        }
-        if let threshold = settings.batteryThreshold {
-            guard AppSettings.batteryPauseThresholdRange.contains(threshold) else {
-                throw DeclarativeConfigError.invalid("settings: battery-threshold must be 5-95")
+        if compute != nil || egressTunnel != nil {
+            let resolvedPolicy = try resolvedVMNetworkPolicy()
+            let maxSlots = compute?.maxVMSlots ?? current.compute?.maxVMSlots
+            if let maxSlots, !(0...MacOSVMConstants.maxConcurrentMacOSVMs).contains(maxSlots) {
+                throw DeclarativeConfigError.invalid(
+                    "compute.max-vm-slots must be between 0 and \(MacOSVMConstants.maxConcurrentMacOSVMs)"
+                )
             }
-            result.batteryPauseThreshold = threshold
+            result.compute = ComputeSettings(
+                operatingMode: compute?.operatingMode ?? current.compute?.operatingMode,
+                maxVMSlots: maxSlots,
+                networkMode: compute?.networkMode ?? resolvedPolicy.mode,
+                egressTunnel: resolvedPolicy.egressTunnel
+            )
         }
         return result
     }
@@ -374,7 +390,15 @@ struct DeclarativeConfig: Codable, Equatable {
 
     /// Describe the current setup as a config file.
     static func export(runners: [Runner], settings: AppSettings) -> DeclarativeConfig {
-        DeclarativeConfig(
+        let computeSpec: ComputeSpec? = settings.compute.map { compute in
+            ComputeSpec(
+                operatingMode: compute.operatingMode,
+                maxVMSlots: compute.maxVMSlots,
+                networkMode: compute.networkMode,
+                egressTunnel: compute.egressTunnel
+            )
+        }
+        return DeclarativeConfig(
             version: 1,
             settings: SettingsSpec(
                 isolation: isolationName(settings.isolationMode) ?? "none",
@@ -395,7 +419,9 @@ struct DeclarativeConfig: Codable, Equatable {
                     image: runner.containerImage,
                     count: nil
                 )
-            }
+            },
+            compute: computeSpec,
+            egressTunnel: nil
         )
     }
 }
@@ -557,6 +583,9 @@ enum ConfigPlanner {
         }
         if old.batteryPauseThreshold != new.batteryPauseThreshold {
             changes.append("battery-threshold → \(new.batteryPauseThreshold)%")
+        }
+        if old.compute != new.compute {
+            changes.append("compute settings updated")
         }
         return changes
     }

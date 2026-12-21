@@ -86,6 +86,7 @@ enum HardwareProbeService {
     /// Collects live host capabilities.
     static func collectCapabilities(
         activeVMSlots: Int = 0,
+        configuredMaxVMSlots: Int? = nil,
         operatingMode: NodeOperatingMode = .dedicated
     ) -> HostCapabilities {
         let chipModel = sysctlString("machdep.cpu.brand_string")
@@ -121,7 +122,8 @@ enum HardwareProbeService {
         }
         #endif
 
-        let maxSlots = isAppleSilicon ? MacOSVMConstants.maxConcurrentMacOSVMs : 0
+        let hardwareMaxSlots = isAppleSilicon ? MacOSVMConstants.maxConcurrentMacOSVMs : 0
+        let maxSlots = configuredMaxVMSlots.map { min(max(0, $0), hardwareMaxSlots) } ?? hardwareMaxSlots
         let clampedActive = min(max(0, activeVMSlots), maxSlots)
         let availableSlots = max(0, maxSlots - clampedActive)
 

@@ -1084,7 +1084,9 @@ enum CLIHandler {
             return
         }
 
-        let manager = MacOSVMManager()
+        let savedCompute = try? ConfigService().loadConfig().settings.compute
+        let configuredMaxSlots = savedCompute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        let manager = MacOSVMManager(maxConcurrentVMs: configuredMaxSlots)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -1111,14 +1113,29 @@ enum CLIHandler {
                 }
 
             case .create(let opts):
-                let tunnel: EgressTunnelConfig? = opts.egressInterface.map { iface in
-                    EgressTunnelConfig(
+                let networkPolicy: VMNetworkPolicy
+                if let egressInterface = opts.egressInterface {
+                    let tunnel = EgressTunnelConfig(
                         provider: .wireguard,
-                        interfaceName: iface,
+                        interfaceName: egressInterface,
                         endpoint: opts.egressEndpoint
                     )
+                    networkPolicy = VMNetworkPolicy(mode: opts.networkMode ?? .egressTunnel, egressTunnel: tunnel)
+                } else if let explicitMode = opts.networkMode {
+                    networkPolicy = VMNetworkPolicy(mode: explicitMode, egressTunnel: nil)
+                } else if let savedCompute {
+                    networkPolicy = try savedCompute.effectiveNetworkPolicy()
+                } else {
+                    networkPolicy = .isolatedDefault
                 }
-                let networkPolicy = VMNetworkPolicy(mode: opts.networkMode, egressTunnel: tunnel)
+
+                let gib: UInt64 = 1_073_741_824
+                let (memBytes, memOverflow) = UInt64(opts.memoryGB).multipliedReportingOverflow(by: gib)
+                let (diskBytes, diskOverflow) = UInt64(opts.diskGB).multipliedReportingOverflow(by: gib)
+                guard !memOverflow, !diskOverflow else {
+                    throw MacOSVMError.invalidQuota("Memory or disk size overflows supported quota range")
+                }
+
                 let profile = VMProfile(
                     name: opts.name,
                     baseImagePath: opts.baseImagePath,
@@ -1126,8 +1143,8 @@ enum CLIHandler {
                     hardwareModelPath: opts.hardwareModelPath,
                     quota: VMQuota(
                         vcpus: opts.vcpus,
-                        memoryBytes: UInt64(opts.memoryGB) * 1_073_741_824,
-                        diskBytes: UInt64(opts.diskGB) * 1_073_741_824
+                        memoryBytes: memBytes,
+                        diskBytes: diskBytes
                     ),
                     securityPolicy: VMSecurityPolicy(
                         allowHostFolderMounts: false,
@@ -1153,7 +1170,9 @@ enum CLIHandler {
                     print(String(decoding: data, as: UTF8.self))
                 } else {
                     print("Started VM '\(instance.name)' (\(instance.id.uuidString)).")
+                    print("Hosting macOS VM in foreground; press Ctrl-C to stop cleanly.")
                 }
+                await hostMacOSVMInForeground(manager: manager, vmID: instance.id, name: instance.name)
 
             case .stop(let target, let force, let json):
                 let instance = try await manager.stopVM(namedOrID: target, force: force)
@@ -1219,9 +1238,12 @@ enum CLIHandler {
         }
 
         do {
-            let slots = MacOSVMManager.readPersistedSlotSummary()
+            let savedCompute = try? ConfigService().loadConfig().settings.compute
+            let maxSlots = savedCompute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+            let slots = MacOSVMManager.readPersistedSlotSummary(maxSlots: maxSlots)
             let capabilities = HardwareProbeService.collectCapabilities(
                 activeVMSlots: slots.activeSlots,
+                configuredMaxVMSlots: maxSlots,
                 operatingMode: command.operatingMode
             )
             let benchmark = command.includeBenchmark ? HardwareProbeService.runBenchmark() : nil
@@ -1269,7 +1291,12 @@ enum CLIHandler {
         }
 
         do {
-            let node = ComputeNode(operatingMode: command.operatingMode)
+            let savedCompute = try? ConfigService().loadConfig().settings.compute
+            let maxSlots = savedCompute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+            let node = ComputeNode(
+                vmManager: MacOSVMManager(maxConcurrentVMs: maxSlots),
+                operatingMode: command.operatingMode
+            )
             let report = try await node.probe(
                 includeBenchmark: !command.skipBenchmark,
                 challengeNonce: command.challengeNonce,
@@ -1317,6 +1344,40 @@ enum CLIHandler {
         } catch {
             print("Error: \(error.localizedDescription)")
             exitCode = 1
+        }
+    }
+
+    /// Keeps the CLI process alive while hosting a `Virtualization.framework` macOS VM
+    /// and reconciles its registry state cleanly on SIGINT/SIGTERM.
+    @MainActor
+    private static func hostMacOSVMInForeground(manager: MacOSVMManager, vmID: UUID, name: String) async {
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        var stopRequested = false
+        sigInt.setEventHandler { stopRequested = true }
+        sigTerm.setEventHandler { stopRequested = true }
+        sigInt.resume()
+        sigTerm.resume()
+        defer {
+            sigInt.cancel()
+            sigTerm.cancel()
+            signal(SIGINT, SIG_DFL)
+            signal(SIGTERM, SIG_DFL)
+        }
+
+        while !stopRequested {
+            guard let current = await manager.vm(id: vmID), current.state == .running else {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+
+        if stopRequested {
+            print("\nStopping VM '\(name)'...")
+            _ = try? await manager.stopVM(namedOrID: vmID.uuidString, force: false)
+            print("VM '\(name)' stopped.")
         }
     }
 }

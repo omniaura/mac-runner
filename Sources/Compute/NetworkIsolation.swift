@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Guest VM network isolation mode.
@@ -86,7 +87,7 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
     func validate() throws {
         guard Self.isValidInterfaceName(interfaceName) else {
             throw MacOSVMError.networkIsolationFailed(
-                "Invalid tunnel interface name '\(interfaceName)' (must match ^[A-Za-z0-9._-]+$)"
+                "Invalid tunnel interface name '\(interfaceName)' (must be 1-15 characters matching ^[A-Za-z][A-Za-z0-9._-]*$)"
             )
         }
         if let endpoint, !endpoint.isEmpty {
@@ -112,7 +113,8 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
     }
 
     static func isValidInterfaceName(_ name: String) -> Bool {
-        !name.isEmpty && name.count <= 16 &&
+        // Darwin IFNAMSIZ is 16 bytes including the trailing NUL, so names are at most 15 chars.
+        !name.isEmpty && name.count <= 15 &&
             name.range(of: #"^[A-Za-z][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil
     }
 
@@ -122,11 +124,32 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
     }
 
     static func isValidCIDR(_ cidr: String) -> Bool {
-        cidr.range(of: #"^[0-9A-Fa-f:.]+/[0-9]{1,3}$"#, options: .regularExpression) != nil
+        let parts = cidr.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let prefix = Int(parts[1]),
+              prefix >= 0 else {
+            return false
+        }
+        let address = String(parts[0])
+        if address.contains(":") {
+            return prefix <= 128 && isValidIPv6(address)
+        } else {
+            return prefix <= 32 && isValidIPv4(address)
+        }
     }
 
     static func isValidIPAddress(_ ip: String) -> Bool {
-        ip.range(of: #"^[0-9A-Fa-f:.]+$"#, options: .regularExpression) != nil
+        ip.contains(":") ? isValidIPv6(ip) : isValidIPv4(ip)
+    }
+
+    private static func isValidIPv4(_ address: String) -> Bool {
+        var addr = in_addr()
+        return address.withCString { inet_pton(AF_INET, $0, &addr) } == 1
+    }
+
+    private static func isValidIPv6(_ address: String) -> Bool {
+        var addr = in6_addr()
+        return address.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
     }
 }
 
@@ -295,8 +318,14 @@ protocol NetworkCommandExecuting: Sendable {
 struct SystemPfctlExecutor: NetworkCommandExecuting {
     func runPfctl(arguments: [String], stdin: String?) throws -> (exitCode: Int32, output: String) {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
-        process.arguments = arguments
+        if geteuid() == 0 {
+            process.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
+            process.arguments = arguments
+        } else {
+            // Non-root callers require passwordless sudo for /sbin/pfctl.
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            process.arguments = ["-n", "/sbin/pfctl"] + arguments
+        }
 
         let outPipe = Pipe()
         process.standardOutput = outPipe
@@ -324,40 +353,81 @@ struct SystemPfctlExecutor: NetworkCommandExecuting {
 actor NetworkIsolationService {
     private let executor: any NetworkCommandExecuting
     private var activePolicies: [UUID: VMNetworkPolicy] = [:]
+    private var pfEnableTokens: [UUID: String] = [:]
 
     init(executor: any NetworkCommandExecuting = SystemPfctlExecutor()) {
         self.executor = executor
     }
 
     /// Generates and applies `pf` anchor rules for a VM lease.
+    /// Verifies that the main `pf` ruleset attaches `com.mac-runner.vm-isolation`
+    /// and enables `pf` with a reference token (`pfctl -E`) so rules are actively enforced.
     /// Returns the rendered ruleset for inspection/logging.
     @discardableResult
     func applyPolicy(_ policy: VMNetworkPolicy, for vmID: UUID, dryRun: Bool = false) throws -> String {
         let rules = try PacketFilterRuleGenerator.generateRules(for: policy, vmID: vmID)
-        activePolicies[vmID] = policy
 
         guard policy.mode != .none, !dryRun else {
+            activePolicies[vmID] = policy
             return rules
         }
 
-        let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
-        let result = try executor.runPfctl(arguments: ["-a", anchor, "-f", "-"], stdin: rules)
-        guard result.exitCode == 0 else {
-            activePolicies.removeValue(forKey: vmID)
+        // 1. Verify the host's main pf ruleset evaluates our anchor.
+        let anchorsResult = try executor.runPfctl(arguments: ["-s", "Anchors"], stdin: nil)
+        guard anchorsResult.exitCode == 0 else {
             throw MacOSVMError.networkIsolationFailed(
-                "pfctl failed (exit \(result.exitCode)): \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+                "pfctl -s Anchors failed (exit \(anchorsResult.exitCode)): \(anchorsResult.output.trimmingCharacters(in: .whitespacesAndNewlines))"
             )
+        }
+        let hasAnchor = anchorsResult.output
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .contains { $0 == PacketFilterRuleGenerator.anchorName || $0 == "\(PacketFilterRuleGenerator.anchorName)/*" }
+        guard hasAnchor else {
+            throw MacOSVMError.networkIsolationFailed(
+                "Host pf ruleset does not attach anchor '\(PacketFilterRuleGenerator.anchorName)/*'. Add `anchor \"\(PacketFilterRuleGenerator.anchorName)/*\"` to /etc/pf.conf and reload pfctl before starting networked multi-tenant VMs."
+            )
+        }
+
+        // 2. Enable pf with a reference-counted token so isolation is actively enforced.
+        let enableResult = try executor.runPfctl(arguments: ["-E"], stdin: nil)
+        guard enableResult.exitCode == 0 else {
+            throw MacOSVMError.networkIsolationFailed(
+                "pfctl -E failed (exit \(enableResult.exitCode)): \(enableResult.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+            )
+        }
+        let token = Self.parsePfEnableToken(from: enableResult.output)
+
+        // 3. Load the per-VM anchor ruleset.
+        let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
+        let loadResult = try executor.runPfctl(arguments: ["-a", anchor, "-f", "-"], stdin: rules)
+        guard loadResult.exitCode == 0 else {
+            if let token {
+                _ = try? executor.runPfctl(arguments: ["-X", token], stdin: nil)
+            }
+            throw MacOSVMError.networkIsolationFailed(
+                "pfctl failed (exit \(loadResult.exitCode)): \(loadResult.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+            )
+        }
+
+        activePolicies[vmID] = policy
+        if let token {
+            pfEnableTokens[vmID] = token
         }
         return rules
     }
 
-    /// Flushes `pf` anchor rules when a VM stops or is destroyed.
+    /// Flushes `pf` anchor rules and releases the `pfctl -E` reference token when a VM stops or is destroyed.
     func removePolicy(for vmID: UUID, dryRun: Bool = false) throws {
         let previous = activePolicies.removeValue(forKey: vmID)
+        let token = pfEnableTokens.removeValue(forKey: vmID)
         guard let previous, previous.mode != .none, !dryRun else { return }
 
         let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
         let result = try executor.runPfctl(arguments: ["-a", anchor, "-F", "all"], stdin: nil)
+        if let token {
+            _ = try? executor.runPfctl(arguments: ["-X", token], stdin: nil)
+        }
         guard result.exitCode == 0 else {
             throw MacOSVMError.networkIsolationFailed(
                 "pfctl flush failed (exit \(result.exitCode)): \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -367,5 +437,18 @@ actor NetworkIsolationService {
 
     func activePolicy(for vmID: UUID) -> VMNetworkPolicy? {
         activePolicies[vmID]
+    }
+
+    /// Extracts the reference token printed by `pfctl -E` (e.g. `Token : 1234567890`).
+    static func parsePfEnableToken(from output: String) -> String? {
+        for line in output.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("token"),
+               let colon = trimmed.firstIndex(of: ":") {
+                let value = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
     }
 }

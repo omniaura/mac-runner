@@ -225,6 +225,7 @@ actor LeaseManager {
     private let diskCleanupHandler: (@Sendable () async -> Void)?
 
     private var leases: [UUID: ComputeLease] = [:]
+    private var inFlightLeaseIDs: Set<UUID> = []
     private var lastProtectionSnapshot: HostProtectionSnapshot
     private var operatingMode: NodeOperatingMode
 
@@ -287,12 +288,42 @@ actor LeaseManager {
 
     /// Requests a new isolated macOS VM lease. Returns a signed `LeaseReceipt` whether
     /// admitted or rejected so external schedulers get an auditable response.
+    ///
+    /// Note: External callers that do not pass `protection:` rely on the latest snapshot
+    /// pushed via `updateProtectionSnapshot(_:)` (which `RunnerManager` updates on each
+    /// status poll and on `pauseAll()`/`resumeAll()`).
     func requestLease(
         _ request: ComputeLeaseRequest,
         protection: HostProtectionSnapshot? = nil
     ) async throws -> (lease: ComputeLease, receipt: LeaseReceipt) {
         let snapshot = protection ?? lastProtectionSnapshot
         lastProtectionSnapshot = snapshot
+
+        // Idempotency / duplicate lease guard: never overwrite an existing lease record.
+        if let existing = leases[request.leaseID] {
+            let receipt = try signReceipt(for: existing, issuedAt: snapshot.now)
+            return (existing, receipt)
+        }
+        if inFlightLeaseIDs.contains(request.leaseID) {
+            let duplicate = ComputeLease(
+                leaseID: request.leaseID,
+                tenantID: request.tenantID,
+                workloadType: request.workloadType,
+                vmID: nil,
+                vmName: request.vmProfile.name,
+                status: .rejected,
+                admittedAt: snapshot.now,
+                expiresAt: snapshot.now,
+                completedAt: snapshot.now,
+                terminationReason: "duplicate-in-flight-lease-id",
+                rejectionReasons: [.vmProvisioningFailed]
+            )
+            let receipt = try signReceipt(for: duplicate, issuedAt: snapshot.now)
+            return (duplicate, receipt)
+        }
+
+        inFlightLeaseIDs.insert(request.leaseID)
+        defer { inFlightLeaseIDs.remove(request.leaseID) }
 
         let decision = await evaluateAdmission(for: request, protection: snapshot)
         guard decision.isAdmitted else {
@@ -314,17 +345,27 @@ actor LeaseManager {
             return (rejected, receipt)
         }
 
-        // Provision & boot ephemeral macOS VM
+        // Provision & boot ephemeral macOS VM; destroy provisional VM if startup fails.
+        var createdVMID: UUID?
         let vm: VMInstance
         do {
             let created = try await vmManager.createVM(profile: request.vmProfile, leaseID: request.leaseID)
+            createdVMID = created.id
             vm = try await vmManager.startVM(namedOrID: created.id.uuidString)
         } catch {
+            var retainedVMID: UUID? = nil
+            if let provisionalID = createdVMID {
+                do {
+                    try await vmManager.destroyVM(namedOrID: provisionalID.uuidString, force: true)
+                } catch {
+                    retainedVMID = provisionalID
+                }
+            }
             let failed = ComputeLease(
                 leaseID: request.leaseID,
                 tenantID: request.tenantID,
                 workloadType: request.workloadType,
-                vmID: nil,
+                vmID: retainedVMID,
                 vmName: request.vmProfile.name,
                 status: .rejected,
                 admittedAt: snapshot.now,
@@ -336,6 +377,34 @@ actor LeaseManager {
             leases[failed.leaseID] = failed
             let receipt = try signReceipt(for: failed, issuedAt: snapshot.now)
             return (failed, receipt)
+        }
+
+        // Re-check latest host protections after async VM boot suspension so a concurrent
+        // pause/battery/disk event cannot be bypassed by an in-flight boot.
+        let postBootReasons = lastProtectionSnapshot.activeProtectionReasons()
+        if !postBootReasons.isEmpty {
+            var retainedVMID: UUID? = nil
+            do {
+                try await vmManager.destroyVM(namedOrID: vm.id.uuidString, force: true)
+            } catch {
+                retainedVMID = vm.id
+            }
+            let rejected = ComputeLease(
+                leaseID: request.leaseID,
+                tenantID: request.tenantID,
+                workloadType: request.workloadType,
+                vmID: retainedVMID,
+                vmName: vm.name,
+                status: .rejected,
+                admittedAt: lastProtectionSnapshot.now,
+                expiresAt: lastProtectionSnapshot.now,
+                completedAt: lastProtectionSnapshot.now,
+                terminationReason: postBootReasons.map(\.rawValue).joined(separator: ","),
+                rejectionReasons: postBootReasons
+            )
+            leases[rejected.leaseID] = rejected
+            let receipt = try signReceipt(for: rejected, issuedAt: lastProtectionSnapshot.now)
+            return (rejected, receipt)
         }
 
         let lease = ComputeLease(
@@ -358,7 +427,7 @@ actor LeaseManager {
     /// - When any host protection is active (paused, low battery, quiet hours, disk pressure,
     ///   resource alerts), transitions `.active` leases to `.draining`.
     /// - If `terminateDrainingImmediately` is true (e.g. critical battery/disk pressure),
-    ///   immediately stops & wipes the draining VMs and emits signed termination receipts.
+    ///   stops & wipes both `.active` and already-`.draining` VMs and emits signed termination receipts.
     /// - When disk pressure is present, invokes `diskCleanupHandler` if configured.
     @discardableResult
     func enforceHostProtections(
@@ -376,14 +445,21 @@ actor LeaseManager {
         let reasonText = reasons.map(\.rawValue).joined(separator: ",")
         var receipts: [LeaseReceipt] = []
 
-        let activeIDs = leases.values
-            .filter { $0.status == .active }
+        let targetIDs = leases.values
+            .filter { lease in
+                if terminateDrainingImmediately {
+                    return lease.status == .active || lease.status == .draining
+                }
+                return lease.status == .active
+            }
             .map(\.leaseID)
 
-        for id in activeIDs {
+        for id in targetIDs {
             guard var lease = leases[id] else { continue }
             lease.status = .draining
-            lease.drainedAt = snapshot.now
+            if lease.drainedAt == nil {
+                lease.drainedAt = snapshot.now
+            }
             lease.terminationReason = reasonText
             leases[id] = lease
 
@@ -404,6 +480,8 @@ actor LeaseManager {
     }
 
     /// Completes or terminates a lease, tearing down and wiping its ephemeral VM.
+    /// Propagates VM teardown failures before recording terminal status so failed
+    /// teardowns remain retryable.
     func terminateLease(
         leaseID: UUID,
         reason: String? = nil,
@@ -415,7 +493,11 @@ actor LeaseManager {
         }
 
         if let vmID = lease.vmID {
-            try? await vmManager.destroyVM(namedOrID: vmID.uuidString, force: !completedNormally)
+            do {
+                try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: !completedNormally)
+            } catch MacOSVMError.vmNotFound {
+                // Already destroyed; safe to finalize lease.
+            }
         }
 
         lease.status = completedNormally ? .completed : .terminated
@@ -485,6 +567,7 @@ actor LeaseManager {
 
         let capabilities = HardwareProbeService.collectCapabilities(
             activeVMSlots: slots.activeSlots,
+            configuredMaxVMSlots: slots.maxSlots,
             operatingMode: operatingMode
         )
 
@@ -538,6 +621,7 @@ final class ComputeNode: Sendable {
         let slots = await vmManager.slotSummary()
         let capabilities = HardwareProbeService.collectCapabilities(
             activeVMSlots: slots.activeSlots,
+            configuredMaxVMSlots: slots.maxSlots,
             operatingMode: operatingMode
         )
         let benchmark = includeBenchmark

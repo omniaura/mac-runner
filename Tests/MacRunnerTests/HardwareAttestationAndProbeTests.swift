@@ -129,5 +129,23 @@ final class HardwareAttestationAndProbeTests: XCTestCase {
         XCTAssertTrue(probe.json)
         XCTAssertEqual(probe.challengeNonce, "n1")
         XCTAssertTrue(probe.skipBenchmark)
+
+        // Infer egress-tunnel when --egress-interface is passed without --network
+        let inferred = try VMCommand.parse(["create", "w2", "--image", "/tmp/m.img", "--egress-interface", "wg0"]).get()
+        if case .create(let opts) = inferred {
+            XCTAssertEqual(opts.networkMode, .egressTunnel)
+        } else {
+            XCTFail("Expected .create")
+        }
+
+        // Reject invalid flag combinations & overflowing sizes
+        XCTAssertThrowsError(try VMCommand.parse(["create", "w3", "--image", "/tmp/m.img", "--network", "isolated", "--egress-interface", "wg0"]).get())
+        XCTAssertThrowsError(try VMCommand.parse(["create", "w4", "--image", "/tmp/m.img", "--egress-endpoint", "relay:51820"]).get())
+        XCTAssertThrowsError(try VMCommand.parse(["create", "w5", "--image", "/tmp/m.img", "--memory-gb", "17179869184"]).get())
+        XCTAssertThrowsError(try VMCommand.parse(["create", "w6", "--image", "/tmp/m.img", "--disk-gb", "999999"]).get())
+
+        // Configured maxVMSlots caps reported availableVMSlots
+        let cappedCaps = HardwareProbeService.collectCapabilities(activeVMSlots: 1, configuredMaxVMSlots: 1)
+        XCTAssertEqual(cappedCaps.availableVMSlots, 0)
     }
 }

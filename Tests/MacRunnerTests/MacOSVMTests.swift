@@ -198,4 +198,28 @@ final class MacOSVMTests: XCTestCase {
         XCTAssertEqual(summary.totalVMs, 1)
         XCTAssertEqual(summary.runningVMNames, ["persisted-vm"])
     }
+
+    func testMissingAuxiliaryStorageTemplateFailsCreate() async {
+        let vmRoot = tempDir.appendingPathComponent("vms-missing-aux", isDirectory: true)
+        let manager = MacOSVMManager(
+            driver: InMemoryVMDriver(),
+            cloneManager: APFSCloneManager(rootDirectory: vmRoot),
+            applyNetworkRulesDryRun: true,
+            hostPhysicalCPUs: 16,
+            hostMemoryBytes: 64 * 1_073_741_824
+        )
+        var profile = makeProfile(name: "missing-aux")
+        profile.auxiliaryStorageTemplatePath = tempDir.appendingPathComponent("does-not-exist.img").path
+
+        do {
+            _ = try await manager.createVM(profile: profile)
+            XCTFail("Expected invalidProfile for missing auxiliary storage template")
+        } catch let error as MacOSVMError {
+            guard case .invalidProfile = error else {
+                return XCTFail("Expected invalidProfile, got \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
 }

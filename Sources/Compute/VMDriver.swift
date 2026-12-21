@@ -195,20 +195,13 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         platform.hardwareModel = loadedModel
         platform.machineIdentifier = VZMacMachineIdentifier()
 
-        let auxURL = URL(
-            fileURLWithPath: instance.auxiliaryStoragePath
-                ?? URL(fileURLWithPath: instance.workspaceDirectory)
-                    .appendingPathComponent("auxiliary.img").path
-        )
-        if FileManager.default.fileExists(atPath: auxURL.path) {
-            platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: auxURL)
-        } else {
-            platform.auxiliaryStorage = try VZMacAuxiliaryStorage(
-                creatingStorageAt: auxURL,
-                hardwareModel: platform.hardwareModel,
-                options: [.allowOverwrite]
+        guard let auxPath = instance.auxiliaryStoragePath,
+              FileManager.default.fileExists(atPath: auxPath) else {
+            throw MacOSVMError.invalidProfile(
+                "A cloned auxiliary storage image (--aux-storage) is required to boot an installed macOS guest with Virtualization.framework"
             )
         }
+        platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: URL(fileURLWithPath: auxPath))
         config.platform = platform
 
         // Capped CPU and memory quotas

@@ -6,15 +6,23 @@ private final class MockPfctlExecutor: NetworkCommandExecuting, @unchecked Senda
     private let lock = NSLock()
     private(set) var calls: [(arguments: [String], stdin: String?)] = []
     var exitCode: Int32 = 0
-    var output: String = ""
+    var anchorsOutput: String = "\(PacketFilterRuleGenerator.anchorName)/*\n"
+    var enableOutput: String = "pf enabled\nToken : 987654321\n"
 
     func runPfctl(arguments: [String], stdin: String?) throws -> (exitCode: Int32, output: String) {
         lock.lock()
         calls.append((arguments, stdin))
         let rc = exitCode
-        let out = output
+        let anchors = anchorsOutput
+        let enable = enableOutput
         lock.unlock()
-        return (rc, out)
+        if arguments == ["-s", "Anchors"] {
+            return (rc, anchors)
+        }
+        if arguments == ["-E"] {
+            return (rc, enable)
+        }
+        return (rc, "")
     }
 }
 
@@ -67,6 +75,13 @@ final class NetworkIsolationTests: XCTestCase {
 
         let badEndpoint = EgressTunnelConfig(interfaceName: "wg0", endpoint: "not a valid endpoint")
         XCTAssertThrowsError(try badEndpoint.validate())
+
+        // Strict inet_pton CIDR/IP & Darwin IFNAMSIZ (15-char) checks
+        XCTAssertThrowsError(try EgressTunnelConfig(interfaceName: "abcdefghijklmnop").validate()) // 16 chars
+        XCTAssertThrowsError(try EgressTunnelConfig(interfaceName: "wg0", allowedIPs: ["10.0.0.0/999"]).validate())
+        XCTAssertThrowsError(try EgressTunnelConfig(interfaceName: "wg0", allowedIPs: ["1.2.3/8"]).validate())
+        XCTAssertThrowsError(try EgressTunnelConfig(interfaceName: "wg0", allowedIPs: [":::/64"]).validate())
+        XCTAssertThrowsError(try EgressTunnelConfig(interfaceName: "wg0", dnsServers: ["999.999.999.999"]).validate())
     }
 
     func testNetworkIsolationServiceAppliesAndFlushesAnchor() async throws {
@@ -76,13 +91,34 @@ final class NetworkIsolationTests: XCTestCase {
 
         let rendered = try await service.applyPolicy(.isolatedDefault, for: vmID)
         XCTAssertTrue(rendered.contains("mac_runner_blocked_lan"))
-        XCTAssertEqual(mock.calls.count, 1)
-        XCTAssertEqual(mock.calls[0].arguments, ["-a", "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)", "-f", "-"])
-        XCTAssertEqual(mock.calls[0].stdin, rendered)
+        XCTAssertEqual(mock.calls.count, 3)
+        XCTAssertEqual(mock.calls[0].arguments, ["-s", "Anchors"])
+        XCTAssertEqual(mock.calls[1].arguments, ["-E"])
+        XCTAssertEqual(mock.calls[2].arguments, ["-a", "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)", "-f", "-"])
+        XCTAssertEqual(mock.calls[2].stdin, rendered)
 
         try await service.removePolicy(for: vmID)
-        XCTAssertEqual(mock.calls.count, 2)
-        XCTAssertEqual(mock.calls[1].arguments, ["-a", "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)", "-F", "all"])
+        XCTAssertEqual(mock.calls.count, 5)
+        XCTAssertEqual(mock.calls[3].arguments, ["-a", "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)", "-F", "all"])
+        XCTAssertEqual(mock.calls[4].arguments, ["-X", "987654321"])
+    }
+
+    func testNetworkIsolationServiceFailsWhenMainRulesetLacksAnchor() async {
+        let mock = MockPfctlExecutor()
+        mock.anchorsOutput = "com.apple/*\n"
+        let service = NetworkIsolationService(executor: mock)
+
+        do {
+            _ = try await service.applyPolicy(.isolatedDefault, for: UUID())
+            XCTFail("Expected applyPolicy to fail when host pf ruleset lacks anchor")
+        } catch let error as MacOSVMError {
+            guard case .networkIsolationFailed(let msg) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(msg.contains(PacketFilterRuleGenerator.anchorName))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 
     func testDeclarativeConfigParsesComputeAndEgressTunnelWhileStayingBackwardCompatible() throws {
@@ -115,6 +151,15 @@ final class NetworkIsolationTests: XCTestCase {
         XCTAssertEqual(policy.mode, .egressTunnel)
         XCTAssertEqual(policy.egressTunnel?.interfaceName, "wg0")
         XCTAssertEqual(policy.egressTunnel?.endpoint, "relay.example.net:51820")
+
+        // resolvedSettings + export round-trip preserves compute & egress_tunnel
+        let resolved = try config.resolvedSettings(.default)
+        XCTAssertEqual(resolved.compute?.operatingMode, .idleOnly)
+        XCTAssertEqual(resolved.compute?.maxVMSlots, 2)
+        XCTAssertEqual(resolved.compute?.egressTunnel?.interfaceName, "wg0")
+        let exported = DeclarativeConfig.export(runners: [], settings: resolved)
+        XCTAssertEqual(exported.compute?.operatingMode, .idleOnly)
+        XCTAssertEqual(exported.compute?.egressTunnel?.interfaceName, "wg0")
 
         // Rejects > 2 max-vm-slots
         let invalidSlots = """

@@ -17,7 +17,7 @@ enum VMCommand: Equatable {
         var vcpus: Int = MacOSVMConstants.defaultVCPUs
         var memoryGB: Int = Int(MacOSVMConstants.defaultMemoryBytes / 1_073_741_824)
         var diskGB: Int = Int(MacOSVMConstants.defaultDiskBytes / 1_073_741_824)
-        var networkMode: VMNetworkMode = .isolated
+        var networkMode: VMNetworkMode? = nil
         var egressInterface: String?
         var egressEndpoint: String?
         var enableGPU: Bool = true
@@ -28,12 +28,14 @@ enum VMCommand: Equatable {
     static let usage = """
     Usage:
       mac-runner vm list [--json]
-      mac-runner vm create <name> --image <path> [--vcpus N] [--memory-gb N] [--disk-gb N]
+      mac-runner vm create <name> --image <path> [--hardware-model <path>] [--aux-storage <path>]
+                           [--vcpus N] [--memory-gb N] [--disk-gb N] [--guest-macos N]
                            [--network isolated|egress-tunnel|none] [--egress-interface <if>]
                            [--egress-endpoint <host:port>] [--no-gpu] [--json]
+                           (Note: --hardware-model and --aux-storage are required to start with Virtualization.framework)
       mac-runner vm start <name|id> [--json]
       mac-runner vm stop <name|id> [--force] [--json]
-      mac-runner vm destroy <name|id> [--force]
+      mac-runner vm destroy <name|id> [--graceful]
       mac-runner vm status [<name|id>] [--json]
     """
 
@@ -140,14 +142,18 @@ enum VMCommand: Equatable {
                 opts.vcpus = v
                 i += 2
             case "--memory-gb":
-                guard i + 1 < args.count, let v = Int(args[i + 1]), v > 0 else {
-                    return .failure(.message("--memory-gb requires a positive integer"))
+                let minGB = Int(MacOSVMConstants.minimumMemoryBytes / 1_073_741_824)
+                let maxGB = Int(MacOSVMConstants.maximumMemoryBytes / 1_073_741_824)
+                guard i + 1 < args.count, let v = Int(args[i + 1]), (minGB...maxGB).contains(v) else {
+                    return .failure(.message("--memory-gb must be an integer between \(minGB) and \(maxGB)"))
                 }
                 opts.memoryGB = v
                 i += 2
             case "--disk-gb":
-                guard i + 1 < args.count, let v = Int(args[i + 1]), v > 0 else {
-                    return .failure(.message("--disk-gb requires a positive integer"))
+                let minGB = Int(MacOSVMConstants.minimumDiskBytes / 1_073_741_824)
+                let maxGB = Int(MacOSVMConstants.maximumDiskBytes / 1_073_741_824)
+                guard i + 1 < args.count, let v = Int(args[i + 1]), (minGB...maxGB).contains(v) else {
+                    return .failure(.message("--disk-gb must be an integer between \(minGB) and \(maxGB)"))
                 }
                 opts.diskGB = v
                 i += 2
@@ -189,6 +195,15 @@ enum VMCommand: Equatable {
 
         guard let name else { return .failure(.message("VM name required")) }
         guard let imagePath else { return .failure(.message("--image <path> is required")) }
+        if opts.egressEndpoint != nil && opts.egressInterface == nil {
+            return .failure(.message("--egress-endpoint requires --egress-interface"))
+        }
+        if opts.egressInterface != nil {
+            if let mode = opts.networkMode, mode != .egressTunnel {
+                return .failure(.message("--egress-interface and --egress-endpoint require --network egress-tunnel"))
+            }
+            opts.networkMode = .egressTunnel
+        }
         opts.name = name
         opts.baseImagePath = imagePath
         return .success(.create(opts))
