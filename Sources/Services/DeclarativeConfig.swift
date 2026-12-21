@@ -25,6 +25,66 @@ struct DeclarativeConfig: Codable, Equatable {
     var version: Int?
     var settings: SettingsSpec?
     var runners: [RunnerSpec]
+    var compute: ComputeSpec?
+    var egressTunnel: EgressTunnelConfig?
+
+    enum CodingKeys: String, CodingKey {
+        case version, settings, runners, compute
+        case egressTunnel = "egress_tunnel"
+    }
+
+    struct ComputeSpec: Codable, Equatable {
+        var operatingMode: NodeOperatingMode?
+        var maxVMSlots: Int?
+        var networkMode: VMNetworkMode?
+        var egressTunnel: EgressTunnelConfig?
+
+        enum CodingKeys: String, CodingKey {
+            case operatingMode = "operating-mode"
+            case maxVMSlots = "max-vm-slots"
+            case networkMode = "network-mode"
+            case egressTunnel = "egress_tunnel"
+        }
+    }
+
+    init(
+        version: Int? = nil,
+        settings: SettingsSpec? = nil,
+        runners: [RunnerSpec],
+        compute: ComputeSpec? = nil,
+        egressTunnel: EgressTunnelConfig? = nil
+    ) {
+        self.version = version
+        self.settings = settings
+        self.runners = runners
+        self.compute = compute
+        self.egressTunnel = egressTunnel
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version)
+        settings = try container.decodeIfPresent(SettingsSpec.self, forKey: .settings)
+        runners = try container.decodeIfPresent([RunnerSpec].self, forKey: .runners) ?? []
+        compute = try container.decodeIfPresent(ComputeSpec.self, forKey: .compute)
+        egressTunnel = try container.decodeIfPresent(EgressTunnelConfig.self, forKey: .egressTunnel)
+    }
+
+    /// Resolves the effective VM network policy from optional `compute` / `egress_tunnel` sections.
+    func resolvedVMNetworkPolicy() throws -> VMNetworkPolicy {
+        let tunnel = compute?.egressTunnel ?? egressTunnel
+        let mode: VMNetworkMode
+        if let configuredMode = compute?.networkMode {
+            mode = configuredMode
+        } else if tunnel != nil {
+            mode = .egressTunnel
+        } else {
+            mode = .isolated
+        }
+        let policy = VMNetworkPolicy(mode: mode, egressTunnel: tunnel)
+        try policy.validate()
+        return policy
+    }
 
     struct SettingsSpec: Codable, Equatable {
         var isolation: String?
@@ -129,6 +189,15 @@ struct DeclarativeConfig: Codable, Equatable {
             if let version = config.version, version != supportedVersion {
                 throw DeclarativeConfigError.invalid("version \(version) isn't supported (this Mac Runner reads version \(supportedVersion))")
             }
+            if config.compute != nil || config.egressTunnel != nil {
+                if let maxSlots = config.compute?.maxVMSlots,
+                   !(0...MacOSVMConstants.maxConcurrentMacOSVMs).contains(maxSlots) {
+                    throw DeclarativeConfigError.invalid(
+                        "compute.max-vm-slots must be between 0 and \(MacOSVMConstants.maxConcurrentMacOSVMs)"
+                    )
+                }
+                _ = try config.resolvedVMNetworkPolicy()
+            }
             return config
         } catch let error as DeclarativeConfigError {
             throw error
@@ -148,9 +217,18 @@ struct DeclarativeConfig: Codable, Equatable {
                 throw DeclarativeConfigError.invalid("unknown key '\(unknown)'\(context)")
             }
         }
-        try check(root, allowed: ["version", "settings", "runners"], context: "")
+        try check(root, allowed: ["version", "settings", "runners", "compute", "egress_tunnel"], context: "")
         if let settings = root["settings"] as? [String: Any] {
             try check(settings, allowed: ["isolation", "quiet-hours", "pause-on-battery", "battery-threshold"], context: " in settings")
+        }
+        if let compute = root["compute"] as? [String: Any] {
+            try check(compute, allowed: ["operating-mode", "max-vm-slots", "network-mode", "egress_tunnel"], context: " in compute")
+            if let tunnel = compute["egress_tunnel"] as? [String: Any] {
+                try check(tunnel, allowed: ["provider", "interface", "endpoint", "public-key", "allowed-ips", "dns", "mtu", "config-path"], context: " in compute.egress_tunnel")
+            }
+        }
+        if let tunnel = root["egress_tunnel"] as? [String: Any] {
+            try check(tunnel, allowed: ["provider", "interface", "endpoint", "public-key", "allowed-ips", "dns", "mtu", "config-path"], context: " in egress_tunnel")
         }
         for (index, runner) in ((root["runners"] as? [Any]) ?? []).enumerated() {
             guard let runner = runner as? [String: Any] else { continue }

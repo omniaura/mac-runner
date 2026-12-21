@@ -65,6 +65,19 @@ struct MenuBarView: View {
                 .padding(.vertical, 4)
             }
 
+            if runnerManager.vmSlotSummary.totalVMs > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "desktopcomputer")
+                    Text("macOS VMs: \(runnerManager.vmSlotSummary.activeSlots)/\(runnerManager.vmSlotSummary.maxSlots) slots active (\(runnerManager.vmSlotSummary.totalVMs) total)")
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(.caption2)
+                .foregroundColor(runnerManager.vmSlotSummary.activeSlots > 0 ? .accentColor : .secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            }
+
             Divider()
 
             // Actions

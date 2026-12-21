@@ -38,6 +38,8 @@ class RunnerManager: ObservableObject {
     @Published private(set) var resourceUsage: [UUID: RunnerResourceUsage] = [:]
     /// Busy runners that will pause as soon as their current job finishes.
     @Published private(set) var pendingAutoPauses: [UUID: AutoPauseReason] = [:]
+    /// Live summary of isolated macOS VM slots (0..2 on Apple Silicon).
+    @Published private(set) var vmSlotSummary: VMSlotSummary = MacOSVMManager.readPersistedSlotSummary()
 
     private let configService = ConfigService()
     private let ghService = GHCLIService.shared
@@ -1159,10 +1161,24 @@ class RunnerManager: ObservableObject {
         RunnerResourceUsage.total(Array(resourceUsage.values))
     }
 
+    /// Captures current host protection signals for `ComputeNode` / `LeaseManager` admission checks.
+    func hostProtectionSnapshot(now: Date = Date()) -> HostProtectionSnapshot {
+        let allPaused = !runners.isEmpty && runners.allSatisfy { $0.status == .paused }
+        return HostProtectionSnapshot(
+            isManuallyPaused: allPaused,
+            settings: currentSettings,
+            powerState: powerState,
+            availableDiskBytes: diskCleanupService.availableDiskBytes(),
+            currentResourceUsage: totalResourceUsage,
+            now: now
+        )
+    }
+
     /// Sample CPU and memory for every running runner, and workspace size every
     /// few minutes (or when `measureDisk` is set, which also waits for it).
     /// Sampling runs off the main actor with timeouts; the status poll doesn't wait for it.
     func refreshResourceUsage(now: Date = Date(), measureDisk: Bool = false) async {
+        vmSlotSummary = MacOSVMManager.readPersistedSlotSummary()
         guard !isSamplingResources else { return }
         isSamplingResources = true
         defer { isSamplingResources = false }

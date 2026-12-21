@@ -114,6 +114,12 @@ enum CLIHandler {
             await handleSchedule(args: Array(args.dropFirst()))
         case "battery":
             await handleBattery(args: Array(args.dropFirst()))
+        case "vm":
+            await handleVM(args: Array(args.dropFirst()))
+        case "attest":
+            await handleAttest(args: Array(args.dropFirst()))
+        case "probe":
+            await handleProbe(args: Array(args.dropFirst()))
         default:
             print("Unknown command: \(command)")
             printUsage()
@@ -147,6 +153,9 @@ enum CLIHandler {
           logs <name>       Show a runner's logs (--follow to stream, --diag for diagnostics)
           schedule          Show or set quiet hours (daily pause window)
           battery           Show or set pausing on low battery
+          vm <subcommand>   Manage isolated ephemeral macOS VMs (list|create|start|stop|destroy|status)
+          attest            Generate a signed Apple Silicon hardware attestation (--challenge, --json)
+          probe             Inspect Apple Silicon capabilities & run micro-benchmarks (--json)
           uninstall         Remove all runners and every file Mac Runner created
           help              Show this help message
           version           Show version
@@ -1057,6 +1066,257 @@ enum CLIHandler {
             }
         } catch {
             print("Error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Compute Node & Ephemeral macOS VMs
+
+    @MainActor
+    private static func handleVM(args: [String]) async {
+        let command: VMCommand
+        switch VMCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            print("Error: \(error.text)")
+            print(VMCommand.usage)
+            exitCode = 1
+            return
+        }
+
+        let manager = MacOSVMManager()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+
+        do {
+            switch command {
+            case .list(let json):
+                let vms = await manager.listVMs()
+                if json {
+                    let data = try encoder.encode(vms)
+                    print(String(decoding: data, as: UTF8.self))
+                    return
+                }
+                if vms.isEmpty {
+                    print("No macOS VMs configured.")
+                    return
+                }
+                let summary = await manager.slotSummary()
+                print("macOS VMs (\(summary.activeSlots)/\(summary.maxSlots) Apple Silicon slots active):")
+                for vm in vms {
+                    let memGB = vm.profile.quota.memoryBytes / 1_073_741_824
+                    let gpu = vm.profile.enableParavirtualizedGPU ? "Metal" : "no-gpu"
+                    print("  \(vm.state.icon) \(vm.name)  [\(vm.state.rawValue)]  \(vm.profile.quota.vcpus) vCPU / \(memGB) GB / \(gpu) / net:\(vm.profile.securityPolicy.networkPolicy.mode.rawValue)  (\(vm.id.uuidString))")
+                }
+
+            case .create(let opts):
+                let tunnel: EgressTunnelConfig? = opts.egressInterface.map { iface in
+                    EgressTunnelConfig(
+                        provider: .wireguard,
+                        interfaceName: iface,
+                        endpoint: opts.egressEndpoint
+                    )
+                }
+                let networkPolicy = VMNetworkPolicy(mode: opts.networkMode, egressTunnel: tunnel)
+                let profile = VMProfile(
+                    name: opts.name,
+                    baseImagePath: opts.baseImagePath,
+                    auxiliaryStorageTemplatePath: opts.auxiliaryStoragePath,
+                    hardwareModelPath: opts.hardwareModelPath,
+                    quota: VMQuota(
+                        vcpus: opts.vcpus,
+                        memoryBytes: UInt64(opts.memoryGB) * 1_073_741_824,
+                        diskBytes: UInt64(opts.diskGB) * 1_073_741_824
+                    ),
+                    securityPolicy: VMSecurityPolicy(
+                        allowHostFolderMounts: false,
+                        allowClipboardSharing: false,
+                        wipeEphemeralDiskOnTeardown: true,
+                        networkPolicy: networkPolicy
+                    ),
+                    enableParavirtualizedGPU: opts.enableGPU,
+                    guestMacOSMajorVersion: opts.guestMacOSMajorVersion
+                )
+                let instance = try await manager.createVM(profile: profile)
+                if opts.json {
+                    let data = try encoder.encode(instance)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    print("Created VM '\(instance.name)' (\(instance.id.uuidString)) via \(instance.cloneMethod.rawValue).")
+                }
+
+            case .start(let target, let json):
+                let instance = try await manager.startVM(namedOrID: target)
+                if json {
+                    let data = try encoder.encode(instance)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    print("Started VM '\(instance.name)' (\(instance.id.uuidString)).")
+                }
+
+            case .stop(let target, let force, let json):
+                let instance = try await manager.stopVM(namedOrID: target, force: force)
+                if json {
+                    let data = try encoder.encode(instance)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    print("Stopped VM '\(instance.name)' (\(instance.id.uuidString)).")
+                }
+
+            case .destroy(let target, let force):
+                try await manager.destroyVM(namedOrID: target, force: force)
+                print("Destroyed VM '\(target)' and wiped ephemeral disk snapshot.")
+
+            case .status(let target, let json):
+                if let target {
+                    guard let instance = await manager.vm(namedOrID: target) else {
+                        throw MacOSVMError.vmNotFound(target)
+                    }
+                    if json {
+                        let data = try encoder.encode(instance)
+                        print(String(decoding: data, as: UTF8.self))
+                    } else {
+                        print("VM: \(instance.name) (\(instance.id.uuidString))")
+                        print("  State: \(instance.state.rawValue)")
+                        print("  Quota: \(instance.profile.quota.vcpus) vCPU, \(instance.profile.quota.memoryBytes / 1_073_741_824) GB RAM, \(instance.profile.quota.diskBytes / 1_073_741_824) GB disk")
+                        print("  Network: \(instance.profile.securityPolicy.networkPolicy.mode.rawValue)")
+                        print("  GPU: \(instance.profile.enableParavirtualizedGPU ? "Paravirtualized Metal" : "disabled")")
+                        print("  Ephemeral disk: \(abbreviate(instance.ephemeralDiskPath)) (\(instance.cloneMethod.rawValue))")
+                    }
+                } else {
+                    let summary = await manager.slotSummary()
+                    if json {
+                        let data = try encoder.encode(summary)
+                        print(String(decoding: data, as: UTF8.self))
+                    } else {
+                        print("macOS VM Status")
+                        print("  Active slots: \(summary.activeSlots)/\(summary.maxSlots) (\(summary.availableSlots) available)")
+                        print("  Total VMs: \(summary.totalVMs)")
+                        if !summary.runningVMNames.isEmpty {
+                            print("  Running: \(summary.runningVMNames.joined(separator: ", "))")
+                        }
+                    }
+                }
+            }
+        } catch {
+            print("Error: \(error.localizedDescription)")
+            exitCode = 1
+        }
+    }
+
+    @MainActor
+    private static func handleAttest(args: [String]) async {
+        let command: AttestCommand
+        switch AttestCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            print("Error: \(error.text)")
+            print(AttestCommand.usage)
+            exitCode = 1
+            return
+        }
+
+        do {
+            let slots = MacOSVMManager.readPersistedSlotSummary()
+            let capabilities = HardwareProbeService.collectCapabilities(
+                activeVMSlots: slots.activeSlots,
+                operatingMode: command.operatingMode
+            )
+            let benchmark = command.includeBenchmark ? HardwareProbeService.runBenchmark() : nil
+            let attestationService = HardwareAttestationService()
+            let report = try attestationService.attest(
+                capabilities: capabilities,
+                benchmark: benchmark,
+                challengeNonce: command.challengeNonce
+            )
+
+            if command.json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(report)
+                print(String(decoding: data, as: UTF8.self))
+            } else {
+                print("Apple Silicon Hardware Attestation")
+                print("  Node ID: \(report.payload.nodeId)")
+                print("  Key backing: \(report.payload.keyBacking.rawValue)")
+                print("  Hardware fingerprint: \(report.payload.hardwareFingerprint)")
+                if let nonce = report.payload.challengeNonce {
+                    print("  Challenge nonce: \(nonce)")
+                }
+                print("  Signature (\(report.signatureAlgorithm)): \(report.signatureBase64)")
+                print("  Public Key (PEM):\n\(report.publicKeyPEM)")
+            }
+        } catch {
+            print("Error: \(error.localizedDescription)")
+            exitCode = 1
+        }
+    }
+
+    @MainActor
+    private static func handleProbe(args: [String]) async {
+        let command: ProbeCommand
+        switch ProbeCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            print("Error: \(error.text)")
+            print(ProbeCommand.usage)
+            exitCode = 1
+            return
+        }
+
+        do {
+            let node = ComputeNode(operatingMode: command.operatingMode)
+            let report = try await node.probe(
+                includeBenchmark: !command.skipBenchmark,
+                challengeNonce: command.challengeNonce,
+                operatingMode: command.operatingMode
+            )
+
+            if command.json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(report)
+                print(String(decoding: data, as: UTF8.self))
+            } else {
+                let cap = report.capabilities
+                let memGB = String(format: "%.1f", Double(cap.unifiedMemoryBytes) / 1_073_741_824.0)
+                print("mac-runner Hardware Probe")
+                print("  Chip: \(cap.chipModel) (\(cap.architecture))")
+                print("  Cores: \(cap.totalPhysicalCores) physical (\(cap.performanceCores)P / \(cap.efficiencyCores)E)")
+                print("  Unified memory: \(memGB) GB")
+                print("  macOS: \(cap.macOSVersion)")
+                if let gpu = cap.metalDeviceName {
+                    let wsGB = cap.metalRecommendedMaxWorkingSetBytes.map {
+                        String(format: " (max working set %.1f GB)", Double($0) / 1_073_741_824.0)
+                    } ?? ""
+                    print("  Metal GPU: \(gpu)\(wsGB)")
+                } else {
+                    print("  Metal GPU: unavailable")
+                }
+                print("  macOS VM slots: \(cap.availableVMSlots)/\(cap.maxVMSlots) available (\(cap.activeVMSlots) active)")
+                print("  Operating mode: \(cap.operatingMode.rawValue)")
+                if let bench = report.benchmark {
+                    print("  Benchmark:")
+                    print("    CPU: \(String(format: "%.0f", bench.cpuOpsPerSecond)) ops/s (\(String(format: "%.1f", bench.cpuElapsedMs)) ms)")
+                    print("    Memory bandwidth: \(String(format: "%.2f", bench.memoryBandwidthGBPerSec)) GB/s (\(String(format: "%.1f", bench.memoryElapsedMs)) ms)")
+                    if bench.metalAvailable, let gflops = bench.metalGFLOPS {
+                        print("    Metal compute: \(String(format: "%.2f", gflops)) GFLOPS (\(String(format: "%.1f", bench.metalElapsedMs ?? 0)) ms)")
+                    } else {
+                        print("    Metal compute: skipped/unavailable")
+                    }
+                }
+                if let attest = report.attestation {
+                    print("  Node ID: \(attest.payload.nodeId) (\(attest.payload.keyBacking.rawValue))")
+                }
+            }
+        } catch {
+            print("Error: \(error.localizedDescription)")
+            exitCode = 1
         }
     }
 }
