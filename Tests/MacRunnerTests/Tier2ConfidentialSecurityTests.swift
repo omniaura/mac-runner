@@ -362,9 +362,16 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
             postureProvider: { badPosture }
         )
 
+        let testQuota = VMQuota(
+            vcpus: MacOSVMConstants.minimumVCPUs,
+            memoryBytes: MacOSVMConstants.minimumMemoryBytes,
+            diskBytes: MacOSVMConstants.minimumDiskBytes
+        )
+
         let tier2Profile = VMProfile(
             name: "tier2-vm-1",
             baseImagePath: baseImageURL.path,
+            quota: testQuota,
             securityPolicy: .tier2Confidential
         )
         let (rejectedLease, rejectedReceipt) = try await blockedManager.requestLease(
@@ -388,6 +395,7 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
         let tier1Profile = VMProfile(
             name: "tier1-vm-bad",
             baseImagePath: baseImageURL.path,
+            quota: testQuota,
             securityPolicy: .strictMultiTenant
         )
         let (badPolicyLease, _) = try await tier2Manager.requestLease(
@@ -401,6 +409,7 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
         let fullTier2Profile = VMProfile(
             name: "tier2-vm-ok",
             baseImagePath: baseImageURL.path,
+            quota: testQuota,
             securityPolicy: .tier2Confidential(egressTunnel: tunnel)
         )
         let (admittedLease, admittedReceipt) = try await tier2Manager.requestLease(
@@ -415,9 +424,11 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
         mockAntiTamper.setDebuggerAttached(true)
         let killReceipts = try await tier2Manager.verifyActiveLeasesIntegrity()
         XCTAssertEqual(killReceipts.count, 1)
-        XCTAssertEqual(killReceipts[0].payload.status, .terminated)
-        XCTAssertEqual(killReceipts[0].payload.terminationReason, LeaseRejectionReason.antiTamperDebuggerDetected.rawValue)
-        XCTAssertTrue(LeaseReceipt.verify(killReceipts[0]))
+        if let firstKill = killReceipts.first {
+            XCTAssertEqual(firstKill.payload.status, .terminated)
+            XCTAssertEqual(firstKill.payload.terminationReason, LeaseRejectionReason.antiTamperDebuggerDetected.rawValue)
+            XCTAssertTrue(LeaseReceipt.verify(firstKill))
+        }
         let remainingActive = await tier2Manager.activeLeases()
         XCTAssertTrue(remainingActive.isEmpty)
 
