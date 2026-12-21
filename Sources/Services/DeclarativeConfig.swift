@@ -27,10 +27,14 @@ struct DeclarativeConfig: Codable, Equatable {
     var runners: [RunnerSpec]
     var compute: ComputeSpec?
     var egressTunnel: EgressTunnelConfig?
+    var securityTier: SecurityTier?
+    var expectedTeamID: String?
 
     enum CodingKeys: String, CodingKey {
         case version, settings, runners, compute
         case egressTunnel = "egress_tunnel"
+        case securityTier = "security_tier"
+        case expectedTeamID = "expected_team_id"
     }
 
     struct ComputeSpec: Codable, Equatable {
@@ -38,12 +42,16 @@ struct DeclarativeConfig: Codable, Equatable {
         var maxVMSlots: Int?
         var networkMode: VMNetworkMode?
         var egressTunnel: EgressTunnelConfig?
+        var securityTier: SecurityTier?
+        var expectedTeamID: String?
 
         enum CodingKeys: String, CodingKey {
             case operatingMode = "operating-mode"
             case maxVMSlots = "max-vm-slots"
             case networkMode = "network-mode"
             case egressTunnel = "egress_tunnel"
+            case securityTier = "security_tier"
+            case expectedTeamID = "expected_team_id"
         }
     }
 
@@ -52,13 +60,17 @@ struct DeclarativeConfig: Codable, Equatable {
         settings: SettingsSpec? = nil,
         runners: [RunnerSpec],
         compute: ComputeSpec? = nil,
-        egressTunnel: EgressTunnelConfig? = nil
+        egressTunnel: EgressTunnelConfig? = nil,
+        securityTier: SecurityTier? = nil,
+        expectedTeamID: String? = nil
     ) {
         self.version = version
         self.settings = settings
         self.runners = runners
         self.compute = compute
         self.egressTunnel = egressTunnel
+        self.securityTier = securityTier
+        self.expectedTeamID = expectedTeamID
     }
 
     init(from decoder: Decoder) throws {
@@ -68,6 +80,20 @@ struct DeclarativeConfig: Codable, Equatable {
         runners = try container.decodeIfPresent([RunnerSpec].self, forKey: .runners) ?? []
         compute = try container.decodeIfPresent(ComputeSpec.self, forKey: .compute)
         egressTunnel = try container.decodeIfPresent(EgressTunnelConfig.self, forKey: .egressTunnel)
+        securityTier = try container.decodeIfPresent(SecurityTier.self, forKey: .securityTier)
+        expectedTeamID = try container.decodeIfPresent(String.self, forKey: .expectedTeamID)
+    }
+
+    /// Resolves the configured compute security tier (defaults to `.tier1Standard`).
+    func resolvedSecurityTier() -> SecurityTier {
+        compute?.securityTier ?? securityTier ?? .tier1Standard
+    }
+
+    /// Resolves the optional pinned Apple Developer ID Team ID.
+    func resolvedExpectedTeamID() -> String? {
+        let raw = compute?.expectedTeamID ?? expectedTeamID
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     /// Resolves the effective VM network policy from optional `compute` / `egress_tunnel` sections,
@@ -232,12 +258,12 @@ struct DeclarativeConfig: Codable, Equatable {
                 throw DeclarativeConfigError.invalid("unknown key '\(unknown)'\(context)")
             }
         }
-        try check(root, allowed: ["version", "settings", "runners", "compute", "egress_tunnel"], context: "")
+        try check(root, allowed: ["version", "settings", "runners", "compute", "egress_tunnel", "security_tier", "expected_team_id"], context: "")
         if let settings = root["settings"] as? [String: Any] {
             try check(settings, allowed: ["isolation", "quiet-hours", "pause-on-battery", "battery-threshold"], context: " in settings")
         }
         if let compute = root["compute"] as? [String: Any] {
-            try check(compute, allowed: ["operating-mode", "max-vm-slots", "network-mode", "egress_tunnel"], context: " in compute")
+            try check(compute, allowed: ["operating-mode", "max-vm-slots", "network-mode", "egress_tunnel", "security_tier", "expected_team_id"], context: " in compute")
             if let tunnel = compute["egress_tunnel"] as? [String: Any] {
                 try check(tunnel, allowed: ["provider", "interface", "endpoint", "public-key", "allowed-ips", "dns", "mtu", "config-path"], context: " in compute.egress_tunnel")
             }

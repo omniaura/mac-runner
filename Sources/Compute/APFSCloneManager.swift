@@ -139,16 +139,87 @@ struct APFSCloneManager: Sendable {
         }
     }
 
+    /// Overwrites ephemeral VM disk headers/metadata (or the entire file for small files <= `maxFullWipeBytes`)
+    /// with zeros and flushes to disk before unlinking. Handles directories recursively.
+    func secureWipe(
+        at url: URL,
+        maxFullWipeBytes: UInt64 = 16 * 1_048_576,
+        headerWipeBytes: Int = 4 * 1_048_576
+    ) throws {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
+
+        if isDir.boolValue {
+            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
+                var filesToWipe: [URL] = []
+                for case let itemURL as URL in enumerator {
+                    let values = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    if values?.isRegularFile == true && values?.isSymbolicLink != true {
+                        filesToWipe.append(itemURL)
+                    }
+                }
+                for fileURL in filesToWipe {
+                    try zeroizeFile(at: fileURL, maxFullWipeBytes: maxFullWipeBytes, headerWipeBytes: headerWipeBytes)
+                }
+            }
+            try fm.removeItem(at: url)
+        } else {
+            try zeroizeFile(at: url, maxFullWipeBytes: maxFullWipeBytes, headerWipeBytes: headerWipeBytes)
+            try fm.removeItem(at: url)
+        }
+    }
+
+    private func zeroizeFile(at fileURL: URL, maxFullWipeBytes: UInt64, headerWipeBytes: Int) throws {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+              let fileSize = attrs[.size] as? UInt64,
+              fileSize > 0 else {
+            return
+        }
+
+        let handle = try FileHandle(forUpdating: fileURL)
+        defer {
+            try? handle.synchronize()
+            try? handle.close()
+        }
+
+        let chunkSize = 65_536
+        let zeroChunk = Data(count: chunkSize)
+
+        let bytesToZeroAtStart: UInt64 = fileSize <= maxFullWipeBytes
+            ? fileSize
+            : min(fileSize, UInt64(max(chunkSize, headerWipeBytes)))
+
+        try handle.seek(toOffset: 0)
+        var remaining = bytesToZeroAtStart
+        while remaining > 0 {
+            let n = Int(min(UInt64(chunkSize), remaining))
+            let slice = n == chunkSize ? zeroChunk : Data(count: n)
+            try handle.write(contentsOf: slice)
+            remaining -= UInt64(n)
+        }
+
+        // For large disk images, also zeroize the trailing 64 KiB (GPT backup header / APFS footer).
+        if fileSize > bytesToZeroAtStart {
+            let tailBytes = min(UInt64(chunkSize), fileSize - bytesToZeroAtStart)
+            try handle.seek(toOffset: fileSize - tailBytes)
+            let tailSlice = tailBytes == UInt64(chunkSize) ? zeroChunk : Data(count: Int(tailBytes))
+            try handle.write(contentsOf: tailSlice)
+        }
+        try handle.synchronize()
+    }
+
     /// Cleanly wipes an ephemeral VM workspace directory on teardown.
     ///
     /// Guards against removing any path outside `rootDirectory`.
-    func wipeEphemeralWorkspace(for vmID: UUID) throws {
+    func wipeEphemeralWorkspace(for vmID: UUID, secureWipe: Bool = false) throws {
         let workspaceDir = rootDirectory.appendingPathComponent(vmID.uuidString, isDirectory: true)
-        try wipeWorkspaceDirectory(workspaceDir)
+        try wipeWorkspaceDirectory(workspaceDir, secureWipe: secureWipe)
     }
 
     /// Cleanly wipes a workspace directory after validating it lives inside `rootDirectory`.
-    func wipeWorkspaceDirectory(_ directory: URL) throws {
+    func wipeWorkspaceDirectory(_ directory: URL, secureWipe: Bool = false) throws {
         let resolvedRoot = rootDirectory.standardizedFileURL.resolvingSymlinksInPath().path
         let resolvedTarget = directory.standardizedFileURL.resolvingSymlinksInPath().path
 
@@ -162,15 +233,20 @@ struct APFSCloneManager: Sendable {
         let fm = FileManager.default
         guard fm.fileExists(atPath: directory.path) else { return }
         do {
-            try fm.removeItem(at: directory)
+            if secureWipe {
+                try self.secureWipe(at: directory)
+            } else {
+                try fm.removeItem(at: directory)
+            }
         } catch {
             throw MacOSVMError.cleanupFailed(path: directory.path, reason: error.localizedDescription)
         }
     }
 
     /// Removes orphaned ephemeral VM directories not referenced by `knownVMIDs`.
+    /// Defaults to `secureWipe: true` so crash-recovery orphans have headers/metadata zeroized before unlink.
     @discardableResult
-    func sweepOrphanedWorkspaces(keeping knownVMIDs: Set<UUID>) throws -> [URL] {
+    func sweepOrphanedWorkspaces(keeping knownVMIDs: Set<UUID>, secureWipe: Bool = true) throws -> [URL] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return [] }
         let entries = try fm.contentsOfDirectory(
@@ -185,7 +261,7 @@ struct APFSCloneManager: Sendable {
                   !knownVMIDs.contains(uuid) else {
                 continue
             }
-            try wipeWorkspaceDirectory(entry)
+            try wipeWorkspaceDirectory(entry, secureWipe: secureWipe)
             removed.append(entry)
         }
         return removed

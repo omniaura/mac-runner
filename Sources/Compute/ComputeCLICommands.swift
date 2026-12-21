@@ -216,9 +216,12 @@ struct AttestCommand: Equatable {
     var json: Bool = false
     var includeBenchmark: Bool = false
     var operatingMode: NodeOperatingMode = .dedicated
+    var targetTier: SecurityTier?
+    var expectedTeamID: String?
 
     static let usage = """
-    Usage: mac-runner attest [--challenge <nonce>] [--with-benchmark] [--mode dedicated|idle-only] [--json]
+    Usage: mac-runner attest [--challenge <nonce>] [--with-benchmark] [--mode dedicated|idle-only]
+                             [--tier 1|2|2-mdm] [--expected-team-id <team-id>] [--json]
     """
 
     static func parse(_ args: [String]) -> Result<AttestCommand, CLIParseError> {
@@ -242,12 +245,81 @@ struct AttestCommand: Equatable {
                 }
                 cmd.operatingMode = mode
                 i += 2
+            case "--tier":
+                guard i + 1 < args.count, let tier = SecurityTier(cliValue: args[i + 1]) else {
+                    return .failure(.message("--tier must be one of: 1, 2, 2-mdm (or tier1, tier2, tier2-mdm)"))
+                }
+                cmd.targetTier = tier
+                i += 2
+            case "--expected-team-id":
+                guard i + 1 < args.count else { return .failure(.message("--expected-team-id requires a Team ID")) }
+                cmd.expectedTeamID = args[i + 1]
+                i += 2
             default:
                 return .failure(.message("Unknown option '\(args[i])'"))
             }
         }
         return .success(cmd)
     }
+}
+
+/// Parsed `mac-runner security-check` arguments.
+struct SecurityCheckCommand: Equatable {
+    var targetTier: SecurityTier = .tier2Confidential
+    var expectedTeamID: String?
+    var mdmCertPath: String?
+    var mdmRootCertPath: String?
+    var json: Bool = false
+
+    static let usage = """
+    Usage: mac-runner security-check [--tier 1|2|2-mdm] [--expected-team-id <team-id>]
+                                     [--mdm-cert <path>] [--mdm-root <path>] [--json]
+    """
+
+    static func parse(_ args: [String]) -> Result<SecurityCheckCommand, CLIParseError> {
+        var cmd = SecurityCheckCommand()
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--tier":
+                guard i + 1 < args.count, let tier = SecurityTier(cliValue: args[i + 1]) else {
+                    return .failure(.message("--tier must be one of: 1, 2, 2-mdm (or tier1, tier2, tier2-mdm)"))
+                }
+                cmd.targetTier = tier
+                i += 2
+            case "--expected-team-id":
+                guard i + 1 < args.count else { return .failure(.message("--expected-team-id requires a Team ID")) }
+                cmd.expectedTeamID = args[i + 1]
+                i += 2
+            case "--mdm-cert":
+                guard i + 1 < args.count else { return .failure(.message("--mdm-cert requires a file path")) }
+                cmd.mdmCertPath = args[i + 1]
+                i += 2
+            case "--mdm-root":
+                guard i + 1 < args.count else { return .failure(.message("--mdm-root requires a file path")) }
+                cmd.mdmRootCertPath = args[i + 1]
+                i += 2
+            case "--json":
+                cmd.json = true
+                i += 1
+            default:
+                return .failure(.message("Unknown option '\(args[i])'"))
+            }
+        }
+        return .success(cmd)
+    }
+}
+
+/// JSON report emitted by `mac-runner security-check --json`.
+struct SecurityCheckReport: Codable, Sendable, Equatable {
+    var schemaVersion: Int
+    var requestedTier: SecurityTier
+    var satisfied: Bool
+    var highestEligibleTier: SecurityTier
+    var blockingReasons: [String]
+    var posture: HostSecurityPosture
+
+    static let currentSchemaVersion = 1
 }
 
 /// Parsed `mac-runner probe` arguments.

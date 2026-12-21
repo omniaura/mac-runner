@@ -42,6 +42,8 @@ class RunnerManager: ObservableObject {
     @Published private(set) var vmSlotSummary: VMSlotSummary = MacOSVMManager.readPersistedSlotSummary()
     /// Explicit host-level manual pause flag set by `pauseAll()` and cleared by `resumeAll()`.
     @Published private(set) var isHostManuallyPaused = false
+    /// Live host security tier / Tier 2 Confidential readiness snapshot for the menu bar badge.
+    @Published private(set) var hostSecurityPosture: HostSecurityPosture?
     /// In-process compute-node facade whose `LeaseManager` receives live host protection snapshots.
     private(set) lazy var computeNode: ComputeNode = {
         let maxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
@@ -1221,6 +1223,16 @@ class RunnerManager: ObservableObject {
         let protection = hostProtectionSnapshot(now: now)
         await computeNode.leaseManager.updateProtectionSnapshot(protection)
         _ = try? await computeNode.leaseManager.enforceHostProtections(protection, terminateDrainingImmediately: false)
+        if hostSecurityPosture == nil {
+            let collected = await Task.detached(priority: .utility) {
+                HostSecurityVerifier.collectPosture(
+                    attestationService: HardwareAttestationService(),
+                    enforceDenyAttach: false,
+                    vmLockdownCompliant: true
+                )
+            }.value
+            hostSecurityPosture = collected
+        }
         guard !isSamplingResources else { return }
         isSamplingResources = true
         defer { isSamplingResources = false }

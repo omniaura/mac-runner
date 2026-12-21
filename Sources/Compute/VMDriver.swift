@@ -216,8 +216,10 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         config.cpuCount = clampedCPUs
         config.memorySize = clampedMemory
 
-        // Paravirtualized Metal GPU (required for Apple Silicon ML / MLX / Xcode workloads)
-        if profile.enableParavirtualizedGPU {
+        // Paravirtualized Metal GPU (required for Apple Silicon ML / MLX / Xcode workloads).
+        // In Tier 2 Confidential mode (`allowHostFramebufferCapture == false`), attach zero
+        // host-capturable display / HID / audio surfaces.
+        if profile.enableParavirtualizedGPU && profile.securityPolicy.allowHostFramebufferCapture {
             let graphics = VZMacGraphicsDeviceConfiguration()
             graphics.displays = [
                 VZMacGraphicsDisplayConfiguration(
@@ -227,6 +229,11 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
                 )
             ]
             config.graphicsDevices = [graphics]
+        } else {
+            config.graphicsDevices = []
+            config.keyboards = []
+            config.pointingDevices = []
+            config.audioDevices = []
         }
 
         // Ephemeral APFS-cloned disk storage
@@ -246,8 +253,13 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         // Entropy device
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
 
-        // STRICT MULTI-TENANT INVARIANT: zero host folder mounts, zero clipboard sharing
+        // STRICT MULTI-TENANT & TIER 2 INVARIANTS:
+        // - Zero host folder mounts (`directorySharingDevices = []`)
+        // - Zero host-logged serial consoles when `allowSerialConsoleLogging == false`
         config.directorySharingDevices = []
+        if !profile.securityPolicy.allowSerialConsoleLogging {
+            config.serialPorts = []
+        }
 
         return config
     }

@@ -18,8 +18,70 @@ struct AttestationPayload: Codable, Sendable, Equatable {
     var capabilitiesDigest: String
     var benchmarkDigest: String?
     var keyBacking: AttestationKeyBacking
+    /// Security tier advertised by this node (signed inside the payload).
+    var securityTier: SecurityTier
+    /// Whether this host satisfies all Tier 2 Confidential gates without dev overrides.
+    var tier2Eligible: Bool
+    /// SHA-256 hex digest of the running `mac-runner` binary.
+    var runnerBinarySHA256: String?
+    /// Explicit machine-readable reasons blocking Tier 2 eligibility (empty when eligible).
+    var blockingReasons: [String]
+    /// Full signed host security posture snapshot (SIP, SSV, Boot Security, Hardened Runtime, MDM).
+    var hostSecurityPosture: HostSecurityPosture?
+    /// Stamped `true` ONLY when `allowUnverifiedLocalDev` is enabled; always rejected by `Tier2AttestationVerifier`.
+    var devOverride: Bool
 
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
+
+    init(
+        schemaVersion: Int = AttestationPayload.currentSchemaVersion,
+        nodeId: String,
+        timestamp: Date,
+        challengeNonce: String? = nil,
+        hardwareFingerprint: String,
+        capabilitiesDigest: String,
+        benchmarkDigest: String? = nil,
+        keyBacking: AttestationKeyBacking,
+        securityTier: SecurityTier = .tier1Standard,
+        tier2Eligible: Bool = false,
+        runnerBinarySHA256: String? = nil,
+        blockingReasons: [String] = [],
+        hostSecurityPosture: HostSecurityPosture? = nil,
+        devOverride: Bool = false
+    ) {
+        self.schemaVersion = schemaVersion
+        self.nodeId = nodeId
+        self.timestamp = timestamp
+        self.challengeNonce = challengeNonce
+        self.hardwareFingerprint = hardwareFingerprint
+        self.capabilitiesDigest = capabilitiesDigest
+        self.benchmarkDigest = benchmarkDigest
+        self.keyBacking = keyBacking
+        self.securityTier = securityTier
+        self.tier2Eligible = tier2Eligible
+        self.runnerBinarySHA256 = runnerBinarySHA256
+        self.blockingReasons = blockingReasons
+        self.hostSecurityPosture = hostSecurityPosture
+        self.devOverride = devOverride
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        nodeId = try c.decode(String.self, forKey: .nodeId)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        challengeNonce = try c.decodeIfPresent(String.self, forKey: .challengeNonce)
+        hardwareFingerprint = try c.decode(String.self, forKey: .hardwareFingerprint)
+        capabilitiesDigest = try c.decode(String.self, forKey: .capabilitiesDigest)
+        benchmarkDigest = try c.decodeIfPresent(String.self, forKey: .benchmarkDigest)
+        keyBacking = try c.decode(AttestationKeyBacking.self, forKey: .keyBacking)
+        securityTier = try c.decodeIfPresent(SecurityTier.self, forKey: .securityTier) ?? .tier1Standard
+        tier2Eligible = try c.decodeIfPresent(Bool.self, forKey: .tier2Eligible) ?? false
+        runnerBinarySHA256 = try c.decodeIfPresent(String.self, forKey: .runnerBinarySHA256)
+        blockingReasons = try c.decodeIfPresent([String].self, forKey: .blockingReasons) ?? []
+        hostSecurityPosture = try c.decodeIfPresent(HostSecurityPosture.self, forKey: .hostSecurityPosture)
+        devOverride = try c.decodeIfPresent(Bool.self, forKey: .devOverride) ?? false
+    }
 
     func canonicalJSONData() throws -> Data {
         let encoder = JSONEncoder()
@@ -264,11 +326,14 @@ final class HardwareAttestationService: @unchecked Sendable {
     }
 
     /// Produces a signed `AttestationReport` binding host capabilities, optional benchmark,
-    /// and an optional verifier-supplied challenge nonce.
+    /// full `HostSecurityPosture`, binary SHA-256, Tier 2 eligibility, and verifier challenge nonce.
     func attest(
         capabilities: HostCapabilities,
         benchmark: BenchmarkResult? = nil,
         challengeNonce: String? = nil,
+        hostSecurityPosture: HostSecurityPosture? = nil,
+        securityTier: SecurityTier? = nil,
+        devOverride: Bool = false,
         timestamp: Date = Date()
     ) throws -> AttestationReport {
         let pub = try publicKey()
@@ -276,6 +341,18 @@ final class HardwareAttestationService: @unchecked Sendable {
         let node = try nodeID()
         let capDigest = try capabilities.canonicalDigest()
         let benchDigest = try benchmark?.canonicalDigest()
+
+        let effectiveTier = securityTier ?? hostSecurityPosture?.highestEligibleTier ?? .tier1Standard
+        let tier2Eligible = hostSecurityPosture?.tier2Eligible ?? false
+        let binarySHA256 = hostSecurityPosture?.codeSignature.binarySHA256
+        let blockingReasons: [String]
+        if let posture = hostSecurityPosture {
+            blockingReasons = effectiveTier == .tier2StrictMDM
+                ? posture.strictMDMBlockingReasons
+                : posture.blockingReasons
+        } else {
+            blockingReasons = []
+        }
 
         let payload = AttestationPayload(
             schemaVersion: AttestationPayload.currentSchemaVersion,
@@ -285,7 +362,13 @@ final class HardwareAttestationService: @unchecked Sendable {
             hardwareFingerprint: capabilities.hardwareFingerprint,
             capabilitiesDigest: capDigest,
             benchmarkDigest: benchDigest,
-            keyBacking: backing
+            keyBacking: backing,
+            securityTier: effectiveTier,
+            tier2Eligible: tier2Eligible,
+            runnerBinarySHA256: binarySHA256,
+            blockingReasons: blockingReasons,
+            hostSecurityPosture: hostSecurityPosture,
+            devOverride: devOverride
         )
 
         let payloadData = try payload.canonicalJSONData()
@@ -339,5 +422,179 @@ final class HardwareAttestationService: @unchecked Sendable {
             return false
         }
         return publicKey.isValidSignature(signature, for: data)
+    }
+}
+
+// MARK: - Verifier SDK for Renters & Validators (e.g. ditto-subnet)
+
+/// Policy applied by renters and external validators when verifying a node's `AttestationReport`.
+struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
+    var requiredTier: SecurityTier
+    var maxReportAgeSeconds: TimeInterval
+    var allowedFutureSkewSeconds: TimeInterval
+    var requireSecureEnclaveKey: Bool
+    /// When `true`, rejects `.unreadable` boot security in addition to Reduced/Permissive.
+    var requireVerifiedFullBootSecurity: Bool
+    /// Optional pinned Apple Developer ID Team ID.
+    var expectedTeamID: String?
+    /// Optional allowlist of approved release `mac-runner` binary SHA-256 hex digests.
+    var allowedBinarySHA256s: Set<String>?
+    /// Always reject `devOverride == true` reports in production verification.
+    var rejectDevOverrides: Bool
+
+    static let tier2Confidential = Tier2VerificationPolicy(
+        requiredTier: .tier2Confidential,
+        maxReportAgeSeconds: 300,
+        allowedFutureSkewSeconds: 30,
+        requireSecureEnclaveKey: true,
+        requireVerifiedFullBootSecurity: false,
+        expectedTeamID: nil,
+        allowedBinarySHA256s: nil,
+        rejectDevOverrides: true
+    )
+
+    static func tier2StrictMDM(
+        expectedTeamID: String,
+        allowedBinarySHA256s: Set<String>? = nil
+    ) -> Tier2VerificationPolicy {
+        Tier2VerificationPolicy(
+            requiredTier: .tier2StrictMDM,
+            maxReportAgeSeconds: 300,
+            allowedFutureSkewSeconds: 30,
+            requireSecureEnclaveKey: true,
+            requireVerifiedFullBootSecurity: true,
+            expectedTeamID: expectedTeamID,
+            allowedBinarySHA256s: allowedBinarySHA256s,
+            rejectDevOverrides: true
+        )
+    }
+
+    init(
+        requiredTier: SecurityTier = .tier2Confidential,
+        maxReportAgeSeconds: TimeInterval = 300,
+        allowedFutureSkewSeconds: TimeInterval = 30,
+        requireSecureEnclaveKey: Bool = true,
+        requireVerifiedFullBootSecurity: Bool = false,
+        expectedTeamID: String? = nil,
+        allowedBinarySHA256s: Set<String>? = nil,
+        rejectDevOverrides: Bool = true
+    ) {
+        self.requiredTier = requiredTier
+        self.maxReportAgeSeconds = max(1, maxReportAgeSeconds)
+        self.allowedFutureSkewSeconds = max(0, allowedFutureSkewSeconds)
+        self.requireSecureEnclaveKey = requireSecureEnclaveKey
+        self.requireVerifiedFullBootSecurity = requireVerifiedFullBootSecurity
+        self.expectedTeamID = expectedTeamID
+        self.allowedBinarySHA256s = allowedBinarySHA256s
+        self.rejectDevOverrides = rejectDevOverrides
+    }
+}
+
+/// Structured verdict returned by `Tier2AttestationVerifier.verify(...)`.
+struct Tier2VerificationResult: Codable, Sendable, Equatable {
+    var isValid: Bool
+    var verifiedTier: SecurityTier?
+    var nodeId: String
+    var binarySHA256: String?
+    var failureReasons: [String]
+}
+
+/// Cryptographic verifier SDK used by renters and `ditto-subnet` validators before dispatching
+/// confidential leases to a Mac compute node.
+enum Tier2AttestationVerifier {
+    /// Verifies a node's `AttestationReport` against `policy` and `expectedChallenge`.
+    /// Re-evaluates every host posture gate independently — never blindly trusts self-reported booleans.
+    static func verify(
+        _ report: AttestationReport,
+        policy: Tier2VerificationPolicy = .tier2Confidential,
+        expectedChallenge: String,
+        now: Date = Date()
+    ) -> Tier2VerificationResult {
+        var failures: [String] = []
+        let payload = report.payload
+
+        // 1. Cryptographic signature, nodeId fingerprint, and challenge nonce binding
+        if payload.challengeNonce != expectedChallenge {
+            failures.append("challenge-nonce-mismatch")
+        }
+        if !HardwareAttestationService.verify(report, expectedChallenge: expectedChallenge) {
+            failures.append("invalid-attestation-signature")
+        }
+
+        // 2. Timestamp freshness (anti-replay)
+        let age = now.timeIntervalSince(payload.timestamp)
+        if age > policy.maxReportAgeSeconds {
+            failures.append("attestation-expired")
+        } else if age < -policy.allowedFutureSkewSeconds {
+            failures.append("attestation-timestamp-in-future")
+        }
+
+        // 3. Reject local dev overrides unconditionally when configured
+        if policy.rejectDevOverrides && payload.devOverride {
+            failures.append("dev-override-rejected")
+        }
+
+        // 4. Secure Enclave key backing
+        if policy.requireSecureEnclaveKey && payload.keyBacking != .secureEnclave {
+            failures.append("key-not-secure-enclave-backed")
+        }
+
+        // 5. Host security posture & independent gate re-evaluation
+        if policy.requiredTier >= .tier2Confidential {
+            guard let posture = payload.hostSecurityPosture else {
+                failures.append("missing-host-security-posture")
+                return Tier2VerificationResult(
+                    isValid: false,
+                    verifiedTier: nil,
+                    nodeId: payload.nodeId,
+                    binarySHA256: payload.runnerBinarySHA256,
+                    failureReasons: failures
+                )
+            }
+
+            // Cross-check Secure Enclave claim between top-level payload and embedded posture
+            if policy.requireSecureEnclaveKey && !posture.secureEnclaveKeyBacked {
+                failures.append("posture-secure-enclave-flag-false")
+            }
+
+            // Re-run fail-closed gate evaluator directly on the signed posture fields
+            let postureBlocks = posture.blockingReasons(
+                for: policy.requiredTier,
+                expectedTeamID: policy.expectedTeamID
+            )
+            failures.append(contentsOf: postureBlocks)
+
+            if policy.requireVerifiedFullBootSecurity && posture.bootSecurity != .fullSecurity {
+                failures.append("boot-security-not-verified-full:\(posture.bootSecurity.rawValue)")
+            }
+
+            // Cross-check binary SHA-256 consistency
+            if let topHash = payload.runnerBinarySHA256,
+               let postureHash = posture.codeSignature.binarySHA256,
+               topHash != postureHash {
+                failures.append("binary-sha256-inconsistent")
+            }
+
+            let effectiveHash = payload.runnerBinarySHA256 ?? posture.codeSignature.binarySHA256
+            if let allowlist = policy.allowedBinarySHA256s {
+                if let hash = effectiveHash {
+                    if !allowlist.contains(hash) {
+                        failures.append("binary-sha256-not-allowlisted")
+                    }
+                } else {
+                    failures.append("binary-sha256-missing")
+                }
+            }
+        }
+
+        let uniqueFailures = Array(NSOrderedSet(array: failures)) as? [String] ?? failures
+        let valid = uniqueFailures.isEmpty
+        return Tier2VerificationResult(
+            isValid: valid,
+            verifiedTier: valid ? policy.requiredTier : nil,
+            nodeId: payload.nodeId,
+            binarySHA256: payload.runnerBinarySHA256 ?? payload.hostSecurityPosture?.codeSignature.binarySHA256,
+            failureReasons: uniqueFailures
+        )
     }
 }

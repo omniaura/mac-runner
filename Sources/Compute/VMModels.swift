@@ -77,7 +77,9 @@ struct VMQuota: Codable, Sendable, Equatable {
 ///
 /// By default, host folder mounts and clipboard sharing are strictly disabled,
 /// ephemeral disks are wiped on teardown, and guest networking is isolated from
-/// the host LAN.
+/// the host LAN. Tier 2 Confidential mode additionally removes all host inspection
+/// surfaces (serial console logging, framebuffer capture) and requires in-guest
+/// encrypted storage, an in-guest E2E tunnel, and zeroizing secure wipe on teardown.
 struct VMSecurityPolicy: Codable, Sendable, Equatable {
     /// Multi-tenant VMs must never mount host directories into the guest.
     var allowHostFolderMounts: Bool
@@ -85,23 +87,99 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
     var wipeEphemeralDiskOnTeardown: Bool
     var networkPolicy: VMNetworkPolicy
 
+    /// Tier 2 confidentiality controls (backward-compatible defaults for Tier 1 callers).
+    var allowSerialConsoleLogging: Bool
+    var allowHostFramebufferCapture: Bool
+    var requireInGuestEncryptedStorage: Bool
+    var requireInGuestE2ETunnel: Bool
+    var secureWipeOnTeardown: Bool
+
     static let strictMultiTenant = VMSecurityPolicy(
         allowHostFolderMounts: false,
         allowClipboardSharing: false,
         wipeEphemeralDiskOnTeardown: true,
-        networkPolicy: .isolatedDefault
+        networkPolicy: .isolatedDefault,
+        allowSerialConsoleLogging: true,
+        allowHostFramebufferCapture: true,
+        requireInGuestEncryptedStorage: false,
+        requireInGuestE2ETunnel: false,
+        secureWipeOnTeardown: false
     )
+
+    /// Tier 2 Confidential VM lockdown preset ("Operators can't fuck with renters").
+    static let tier2Confidential = VMSecurityPolicy(
+        allowHostFolderMounts: false,
+        allowClipboardSharing: false,
+        wipeEphemeralDiskOnTeardown: true,
+        networkPolicy: .isolatedDefault,
+        allowSerialConsoleLogging: false,
+        allowHostFramebufferCapture: false,
+        requireInGuestEncryptedStorage: true,
+        requireInGuestE2ETunnel: true,
+        secureWipeOnTeardown: true
+    )
+
+    /// Tier 2 Confidential preset paired with an explicit egress tunnel so renter traffic
+    /// never leaks the operator's IP.
+    static func tier2Confidential(egressTunnel: EgressTunnelConfig) -> VMSecurityPolicy {
+        VMSecurityPolicy(
+            allowHostFolderMounts: false,
+            allowClipboardSharing: false,
+            wipeEphemeralDiskOnTeardown: true,
+            networkPolicy: VMNetworkPolicy(mode: .egressTunnel, egressTunnel: egressTunnel),
+            allowSerialConsoleLogging: false,
+            allowHostFramebufferCapture: false,
+            requireInGuestEncryptedStorage: true,
+            requireInGuestE2ETunnel: true,
+            secureWipeOnTeardown: true
+        )
+    }
 
     init(
         allowHostFolderMounts: Bool = false,
         allowClipboardSharing: Bool = false,
         wipeEphemeralDiskOnTeardown: Bool = true,
-        networkPolicy: VMNetworkPolicy = .isolatedDefault
+        networkPolicy: VMNetworkPolicy = .isolatedDefault,
+        allowSerialConsoleLogging: Bool = true,
+        allowHostFramebufferCapture: Bool = true,
+        requireInGuestEncryptedStorage: Bool = false,
+        requireInGuestE2ETunnel: Bool = false,
+        secureWipeOnTeardown: Bool = false
     ) {
         self.allowHostFolderMounts = allowHostFolderMounts
         self.allowClipboardSharing = allowClipboardSharing
         self.wipeEphemeralDiskOnTeardown = wipeEphemeralDiskOnTeardown
         self.networkPolicy = networkPolicy
+        self.allowSerialConsoleLogging = allowSerialConsoleLogging
+        self.allowHostFramebufferCapture = allowHostFramebufferCapture
+        self.requireInGuestEncryptedStorage = requireInGuestEncryptedStorage
+        self.requireInGuestE2ETunnel = requireInGuestE2ETunnel
+        self.secureWipeOnTeardown = secureWipeOnTeardown
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        allowHostFolderMounts = try c.decodeIfPresent(Bool.self, forKey: .allowHostFolderMounts) ?? false
+        allowClipboardSharing = try c.decodeIfPresent(Bool.self, forKey: .allowClipboardSharing) ?? false
+        wipeEphemeralDiskOnTeardown = try c.decodeIfPresent(Bool.self, forKey: .wipeEphemeralDiskOnTeardown) ?? true
+        networkPolicy = try c.decodeIfPresent(VMNetworkPolicy.self, forKey: .networkPolicy) ?? .isolatedDefault
+        allowSerialConsoleLogging = try c.decodeIfPresent(Bool.self, forKey: .allowSerialConsoleLogging) ?? true
+        allowHostFramebufferCapture = try c.decodeIfPresent(Bool.self, forKey: .allowHostFramebufferCapture) ?? true
+        requireInGuestEncryptedStorage = try c.decodeIfPresent(Bool.self, forKey: .requireInGuestEncryptedStorage) ?? false
+        requireInGuestE2ETunnel = try c.decodeIfPresent(Bool.self, forKey: .requireInGuestE2ETunnel) ?? false
+        secureWipeOnTeardown = try c.decodeIfPresent(Bool.self, forKey: .secureWipeOnTeardown) ?? false
+    }
+
+    /// True when all Tier 2 VM lockdown invariants are satisfied.
+    var isTier2LockdownCompliant: Bool {
+        !allowHostFolderMounts &&
+            !allowClipboardSharing &&
+            wipeEphemeralDiskOnTeardown &&
+            !allowSerialConsoleLogging &&
+            !allowHostFramebufferCapture &&
+            requireInGuestEncryptedStorage &&
+            requireInGuestE2ETunnel &&
+            secureWipeOnTeardown
     }
 
     func validateForMultiTenant() throws {
@@ -112,6 +190,29 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
             throw MacOSVMError.securityPolicyViolation("Clipboard sharing is forbidden in multi-tenant macOS VMs")
         }
         try networkPolicy.validate()
+    }
+
+    /// Strict validation for Tier 2 Confidential leases.
+    func validateForTier2Confidential(requireEgressTunnel: Bool = false) throws {
+        try validateForMultiTenant()
+        guard !allowSerialConsoleLogging else {
+            throw MacOSVMError.securityPolicyViolation("Serial console logging to host is forbidden in Tier 2 confidential VMs")
+        }
+        guard !allowHostFramebufferCapture else {
+            throw MacOSVMError.securityPolicyViolation("Host framebuffer capture is forbidden in Tier 2 confidential VMs")
+        }
+        guard requireInGuestEncryptedStorage else {
+            throw MacOSVMError.securityPolicyViolation("Tier 2 confidential VMs require in-guest encrypted storage")
+        }
+        guard requireInGuestE2ETunnel else {
+            throw MacOSVMError.securityPolicyViolation("Tier 2 confidential VMs require an in-guest E2E encrypted tunnel")
+        }
+        guard wipeEphemeralDiskOnTeardown && secureWipeOnTeardown else {
+            throw MacOSVMError.securityPolicyViolation("Tier 2 confidential VMs require secure zeroizing wipe on teardown")
+        }
+        if requireEgressTunnel && networkPolicy.mode != .egressTunnel {
+            throw MacOSVMError.securityPolicyViolation("Tier 2 egress tunnel enforcement requires networkPolicy.mode == .egressTunnel")
+        }
     }
 }
 
