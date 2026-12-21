@@ -122,6 +122,8 @@ enum CLIHandler {
             await handleSecurityCheck(args: Array(args.dropFirst()))
         case "probe":
             await handleProbe(args: Array(args.dropFirst()))
+        case "sidecar":
+            await handleSidecar(args: Array(args.dropFirst()))
         default:
             print("Unknown command: \(command)")
             printUsage()
@@ -159,6 +161,7 @@ enum CLIHandler {
           attest            Generate a signed Apple Silicon hardware attestation (--challenge, --tier, --json)
           security-check    Audit host SIP/SSV/Boot/Hardened-Runtime/MDM Tier 2 readiness (--tier, --json)
           probe             Inspect Apple Silicon capabilities & run micro-benchmarks (--json)
+          sidecar           Run loopback-only (127.0.0.1) authenticated JSON daemon for Ditto Desktop
           uninstall         Remove all runners and every file Mac Runner created
           help              Show this help message
           version           Show version
@@ -1476,6 +1479,75 @@ enum CLIHandler {
                     exitCode = 1
                 }
             }
+        }
+    }
+
+    @MainActor
+    private static func handleSidecar(args: [String]) async {
+        if args.contains("--help") || args.contains("-h") {
+            print(SidecarCommand.usage)
+            return
+        }
+
+        let command: SidecarCommand
+        switch SidecarCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            writeStderr("Error: \(error.text)\n\(SidecarCommand.usage)\n")
+            exitCode = 1
+            return
+        }
+
+        let config = SidecarConfiguration(
+            port: command.port,
+            token: command.token,
+            exitOnStdinEOF: command.exitOnStdinEOF,
+            parentPID: command.parentPID,
+            operatingMode: command.operatingMode,
+            version: version,
+            expectedTeamID: command.expectedTeamID
+        )
+        let server = SidecarServer(configuration: config)
+
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        sigIntSource.setEventHandler {
+            Task { await server.stop() }
+        }
+        sigTermSource.setEventHandler {
+            Task { await server.stop() }
+        }
+        sigIntSource.resume()
+        sigTermSource.resume()
+        defer {
+            sigIntSource.cancel()
+            sigTermSource.cancel()
+            signal(SIGINT, SIG_DFL)
+            signal(SIGTERM, SIG_DFL)
+        }
+
+        do {
+            let ready = try await server.start()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(ready)
+            if let line = String(data: data, encoding: .utf8) {
+                print(line)
+                fflush(stdout)
+            }
+            await server.waitUntilStopped()
+        } catch {
+            writeStderr("Error: \(error.localizedDescription)\n")
+            exitCode = 1
+        }
+    }
+
+    private static func writeStderr(_ message: String) {
+        if let data = message.data(using: .utf8) {
+            FileHandle.standardError.write(data)
         }
     }
 }
