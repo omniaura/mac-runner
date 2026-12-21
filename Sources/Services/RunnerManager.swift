@@ -38,6 +38,23 @@ class RunnerManager: ObservableObject {
     @Published private(set) var resourceUsage: [UUID: RunnerResourceUsage] = [:]
     /// Busy runners that will pause as soon as their current job finishes.
     @Published private(set) var pendingAutoPauses: [UUID: AutoPauseReason] = [:]
+    /// Live summary of isolated macOS VM slots (0..2 on Apple Silicon).
+    @Published private(set) var vmSlotSummary: VMSlotSummary = MacOSVMManager.readPersistedSlotSummary()
+    /// Explicit host-level manual pause flag set by `pauseAll()` and cleared by `resumeAll()`.
+    @Published private(set) var isHostManuallyPaused = false
+    /// Live host security tier / Tier 2 Confidential readiness snapshot for the menu bar badge.
+    @Published private(set) var hostSecurityPosture: HostSecurityPosture?
+    /// In-process compute-node facade whose `LeaseManager` receives live host protection snapshots.
+    private(set) lazy var computeNode: ComputeNode = {
+        let maxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        let mode = currentSettings.compute?.effectiveOperatingMode ?? .dedicated
+        let vmManager = MacOSVMManager(maxConcurrentVMs: maxSlots)
+        return ComputeNode(
+            vmManager: vmManager,
+            operatingMode: mode,
+            initialProtection: hostProtectionSnapshot()
+        )
+    }()
 
     private let configService = ConfigService()
     private let ghService = GHCLIService.shared
@@ -266,9 +283,24 @@ class RunnerManager: ObservableObject {
             availableUpdate = nil
         }
         saveConfiguration()
+        syncComputeNodeSettings()
         refreshUpdateStatusMessage()
         if loginChanged {
             syncLoginItem()
+        }
+    }
+
+    /// Synchronizes live `ComputeNode` slot limits and operating mode when `currentSettings` changes
+    /// without recreating the underlying `MacOSVMManager` or losing active VM handles.
+    private func syncComputeNodeSettings() {
+        let maxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        let mode = currentSettings.compute?.effectiveOperatingMode ?? .dedicated
+        let snapshot = hostProtectionSnapshot()
+        vmSlotSummary = MacOSVMManager.readPersistedSlotSummary(maxSlots: maxSlots)
+        Task { [computeNode] in
+            await computeNode.vmManager.setMaxConcurrentVMs(maxSlots)
+            await computeNode.leaseManager.setOperatingMode(mode)
+            await computeNode.leaseManager.updateProtectionSnapshot(snapshot)
         }
     }
 
@@ -926,6 +958,7 @@ class RunnerManager: ObservableObject {
     ///
     /// - Throws: RunnerError if stopping any runner fails
     func pauseAll() async throws {
+        isHostManuallyPaused = true
         for runner in runners where runner.status == .running {
             try await stopRunner(runner.id)
             if let index = runners.firstIndex(where: { $0.id == runner.id }) {
@@ -933,6 +966,11 @@ class RunnerManager: ObservableObject {
             }
         }
         saveConfiguration()
+        let snapshot = hostProtectionSnapshot()
+        Task { [computeNode] in
+            await computeNode.leaseManager.updateProtectionSnapshot(snapshot)
+            _ = try? await computeNode.leaseManager.enforceHostProtections(snapshot, terminateDrainingImmediately: false)
+        }
     }
 
     /// Resume all paused runners.
@@ -941,8 +979,13 @@ class RunnerManager: ObservableObject {
     ///
     /// - Throws: RunnerError if starting any runner fails
     func resumeAll() async throws {
+        isHostManuallyPaused = false
         for runner in runners where runner.status == .paused {
             try await startRunner(runner.id)
+        }
+        let snapshot = hostProtectionSnapshot()
+        Task { [computeNode] in
+            await computeNode.leaseManager.updateProtectionSnapshot(snapshot)
         }
     }
 
@@ -1159,10 +1202,37 @@ class RunnerManager: ObservableObject {
         RunnerResourceUsage.total(Array(resourceUsage.values))
     }
 
+    /// Captures current host protection signals for `ComputeNode` / `LeaseManager` admission checks.
+    func hostProtectionSnapshot(now: Date = Date()) -> HostProtectionSnapshot {
+        HostProtectionSnapshot(
+            isManuallyPaused: isHostManuallyPaused,
+            settings: currentSettings,
+            powerState: powerState,
+            availableDiskBytes: diskCleanupService.availableDiskBytes(),
+            currentResourceUsage: totalResourceUsage,
+            now: now
+        )
+    }
+
     /// Sample CPU and memory for every running runner, and workspace size every
     /// few minutes (or when `measureDisk` is set, which also waits for it).
     /// Sampling runs off the main actor with timeouts; the status poll doesn't wait for it.
     func refreshResourceUsage(now: Date = Date(), measureDisk: Bool = false) async {
+        let configuredMaxSlots = currentSettings.compute?.effectiveMaxVMSlots ?? MacOSVMConstants.maxConcurrentMacOSVMs
+        vmSlotSummary = MacOSVMManager.readPersistedSlotSummary(maxSlots: configuredMaxSlots)
+        let protection = hostProtectionSnapshot(now: now)
+        await computeNode.leaseManager.updateProtectionSnapshot(protection)
+        _ = try? await computeNode.leaseManager.enforceHostProtections(protection, terminateDrainingImmediately: false)
+        if hostSecurityPosture == nil {
+            let collected = await Task.detached(priority: .utility) {
+                HostSecurityVerifier.collectPosture(
+                    attestationService: HardwareAttestationService(),
+                    enforceDenyAttach: false,
+                    vmLockdownCompliant: true
+                )
+            }.value
+            hostSecurityPosture = collected
+        }
         guard !isSamplingResources else { return }
         isSamplingResources = true
         defer { isSamplingResources = false }
@@ -1306,6 +1376,7 @@ class RunnerManager: ObservableObject {
         if merged.settings != currentSettings {
             objectWillChange.send()
             currentSettings = merged.settings
+            syncComputeNodeSettings()
         }
         if merged.runners != runners {
             runners = merged.runners

@@ -1,5 +1,29 @@
 # Contributing to Mac Runner
 
+## License & Contributor License Agreement (CLA)
+
+### Source-Available License (BSL 1.1)
+
+Mac Runner is licensed under the **Business Source License 1.1 (BSL 1.1)** with **Omni Aura LLC** as Licensor (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+
+- **Permitted Production Use (Additional Use Grant):**
+  1. Non-commercial personal or internal organizational use as a self-hosted GitHub Actions runner; and
+  2. Production use strictly to participate as a miner / Apple Silicon compute provider on official Bittensor subnet(s) operated by Omni Aura LLC (including SN118 / Ditto Compute Network) or via the Ditto Desktop (`ditto-app`) opt-in compute sidecar.
+- **Commercial / Competing Network Prohibition:** No other company, commercial service, competing Bittensor subnet, or third-party hosted macOS compute / runner-as-a-service network may commercially operate, offer, or wrap Mac Runner without a separate commercial license from Omni Aura LLC.
+- **Change Date & Change License:** On **2030-12-21**, the license converts to the **Apache License, Version 2.0**.
+
+### Contributor License Agreement
+
+Before external pull requests targeting `main` can be merged, the PR author must accept the [Ditto Contributor License Agreement (v1)](CLA.md).
+
+To accept, post the following exact comment on your pull request from the GitHub account that opened it:
+
+```text
+I agree to the Ditto Contributor License Agreement (v1).
+```
+
+The `cla/accepted` status check verifies acceptance automatically (organization members/owners and trusted automation bots are exempt).
+
 ## Commit Convention
 
 We use [Conventional Commits](https://www.conventionalcommits.org/) for automatic semantic versioning.

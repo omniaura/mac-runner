@@ -25,6 +25,107 @@ struct DeclarativeConfig: Codable, Equatable {
     var version: Int?
     var settings: SettingsSpec?
     var runners: [RunnerSpec]
+    var compute: ComputeSpec?
+    var egressTunnel: EgressTunnelConfig?
+    var securityTier: SecurityTier?
+    var expectedTeamID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version, settings, runners, compute
+        case egressTunnel = "egress_tunnel"
+        case securityTier = "security_tier"
+        case expectedTeamID = "expected_team_id"
+    }
+
+    struct ComputeSpec: Codable, Equatable {
+        var operatingMode: NodeOperatingMode?
+        var maxVMSlots: Int?
+        var networkMode: VMNetworkMode?
+        var egressTunnel: EgressTunnelConfig?
+        var securityTier: SecurityTier?
+        var expectedTeamID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case operatingMode = "operating-mode"
+            case maxVMSlots = "max-vm-slots"
+            case networkMode = "network-mode"
+            case egressTunnel = "egress_tunnel"
+            case securityTier = "security_tier"
+            case expectedTeamID = "expected_team_id"
+        }
+    }
+
+    init(
+        version: Int? = nil,
+        settings: SettingsSpec? = nil,
+        runners: [RunnerSpec],
+        compute: ComputeSpec? = nil,
+        egressTunnel: EgressTunnelConfig? = nil,
+        securityTier: SecurityTier? = nil,
+        expectedTeamID: String? = nil
+    ) {
+        self.version = version
+        self.settings = settings
+        self.runners = runners
+        self.compute = compute
+        self.egressTunnel = egressTunnel
+        self.securityTier = securityTier
+        self.expectedTeamID = expectedTeamID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version)
+        settings = try container.decodeIfPresent(SettingsSpec.self, forKey: .settings)
+        runners = try container.decodeIfPresent([RunnerSpec].self, forKey: .runners) ?? []
+        compute = try container.decodeIfPresent(ComputeSpec.self, forKey: .compute)
+        egressTunnel = try container.decodeIfPresent(EgressTunnelConfig.self, forKey: .egressTunnel)
+        securityTier = try container.decodeIfPresent(SecurityTier.self, forKey: .securityTier)
+        expectedTeamID = try container.decodeIfPresent(String.self, forKey: .expectedTeamID)
+    }
+
+    /// Resolves the configured compute security tier (defaults to `.tier1Standard`).
+    func resolvedSecurityTier() -> SecurityTier {
+        compute?.securityTier ?? securityTier ?? .tier1Standard
+    }
+
+    /// Resolves the optional pinned Apple Developer ID Team ID.
+    func resolvedExpectedTeamID() -> String? {
+        let raw = compute?.expectedTeamID ?? expectedTeamID
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    /// Resolves the effective VM network policy from optional `compute` / `egress_tunnel` sections,
+    /// inheriting omitted network fields from `current` before applying defaults.
+    func resolvedVMNetworkPolicy(inheriting current: ComputeSettings? = nil) throws -> VMNetworkPolicy {
+        let explicitTunnel = compute?.egressTunnel ?? egressTunnel
+        let explicitMode = compute?.networkMode
+
+        let effectiveTunnel: EgressTunnelConfig?
+        let effectiveMode: VMNetworkMode
+
+        if let explicitMode {
+            effectiveMode = explicitMode
+            effectiveTunnel = explicitMode == .egressTunnel ? (explicitTunnel ?? current?.egressTunnel) : explicitTunnel
+        } else if let explicitTunnel {
+            effectiveMode = .egressTunnel
+            effectiveTunnel = explicitTunnel
+        } else if let inheritedMode = current?.networkMode {
+            effectiveMode = inheritedMode
+            effectiveTunnel = current?.egressTunnel
+        } else if let inheritedTunnel = current?.egressTunnel {
+            effectiveMode = .egressTunnel
+            effectiveTunnel = inheritedTunnel
+        } else {
+            effectiveMode = .isolated
+            effectiveTunnel = nil
+        }
+
+        let policy = VMNetworkPolicy(mode: effectiveMode, egressTunnel: effectiveTunnel)
+        try policy.validate()
+        return policy
+    }
 
     struct SettingsSpec: Codable, Equatable {
         var isolation: String?
@@ -129,6 +230,15 @@ struct DeclarativeConfig: Codable, Equatable {
             if let version = config.version, version != supportedVersion {
                 throw DeclarativeConfigError.invalid("version \(version) isn't supported (this Mac Runner reads version \(supportedVersion))")
             }
+            if config.compute != nil || config.egressTunnel != nil {
+                if let maxSlots = config.compute?.maxVMSlots,
+                   !(0...MacOSVMConstants.maxConcurrentMacOSVMs).contains(maxSlots) {
+                    throw DeclarativeConfigError.invalid(
+                        "compute.max-vm-slots must be between 0 and \(MacOSVMConstants.maxConcurrentMacOSVMs)"
+                    )
+                }
+                _ = try config.resolvedVMNetworkPolicy()
+            }
             return config
         } catch let error as DeclarativeConfigError {
             throw error
@@ -148,9 +258,18 @@ struct DeclarativeConfig: Codable, Equatable {
                 throw DeclarativeConfigError.invalid("unknown key '\(unknown)'\(context)")
             }
         }
-        try check(root, allowed: ["version", "settings", "runners"], context: "")
+        try check(root, allowed: ["version", "settings", "runners", "compute", "egress_tunnel", "security_tier", "expected_team_id"], context: "")
         if let settings = root["settings"] as? [String: Any] {
             try check(settings, allowed: ["isolation", "quiet-hours", "pause-on-battery", "battery-threshold"], context: " in settings")
+        }
+        if let compute = root["compute"] as? [String: Any] {
+            try check(compute, allowed: ["operating-mode", "max-vm-slots", "network-mode", "egress_tunnel", "security_tier", "expected_team_id"], context: " in compute")
+            if let tunnel = compute["egress_tunnel"] as? [String: Any] {
+                try check(tunnel, allowed: ["provider", "interface", "endpoint", "public-key", "allowed-ips", "dns", "mtu", "config-path"], context: " in compute.egress_tunnel")
+            }
+        }
+        if let tunnel = root["egress_tunnel"] as? [String: Any] {
+            try check(tunnel, allowed: ["provider", "interface", "endpoint", "public-key", "allowed-ips", "dns", "mtu", "config-path"], context: " in egress_tunnel")
         }
         for (index, runner) in ((root["runners"] as? [Any]) ?? []).enumerated() {
             guard let runner = runner as? [String: Any] else { continue }
@@ -268,26 +387,42 @@ struct DeclarativeConfig: Codable, Equatable {
 
     /// Settings with the file's overrides applied.
     func resolvedSettings(_ current: AppSettings) throws -> AppSettings {
-        guard let settings else { return current }
         var result = current
-        if let isolation = settings.isolation {
-            result.isolationMode = try Self.isolation(isolation, context: "settings") ?? IsolationMode.none
-        }
-        if let quietHours = settings.quietHours {
-            let resolved = try quietHours.resolved()
-            // Globally, "never" just means off; keep an existing off window's times.
-            if resolved.enabled || current.quietHours?.enabled == true {
-                result.quietHours = resolved
+        if let settings {
+            if let isolation = settings.isolation {
+                result.isolationMode = try Self.isolation(isolation, context: "settings") ?? IsolationMode.none
+            }
+            if let quietHours = settings.quietHours {
+                let resolved = try quietHours.resolved()
+                // Globally, "never" just means off; keep an existing off window's times.
+                if resolved.enabled || current.quietHours?.enabled == true {
+                    result.quietHours = resolved
+                }
+            }
+            if let pauseOnBattery = settings.pauseOnBattery {
+                result.pauseOnBattery = pauseOnBattery
+            }
+            if let threshold = settings.batteryThreshold {
+                guard AppSettings.batteryPauseThresholdRange.contains(threshold) else {
+                    throw DeclarativeConfigError.invalid("settings: battery-threshold must be 5-95")
+                }
+                result.batteryPauseThreshold = threshold
             }
         }
-        if let pauseOnBattery = settings.pauseOnBattery {
-            result.pauseOnBattery = pauseOnBattery
-        }
-        if let threshold = settings.batteryThreshold {
-            guard AppSettings.batteryPauseThresholdRange.contains(threshold) else {
-                throw DeclarativeConfigError.invalid("settings: battery-threshold must be 5-95")
+        if compute != nil || egressTunnel != nil {
+            let resolvedPolicy = try resolvedVMNetworkPolicy(inheriting: current.compute)
+            let maxSlots = compute?.maxVMSlots ?? current.compute?.maxVMSlots
+            if let maxSlots, !(0...MacOSVMConstants.maxConcurrentMacOSVMs).contains(maxSlots) {
+                throw DeclarativeConfigError.invalid(
+                    "compute.max-vm-slots must be between 0 and \(MacOSVMConstants.maxConcurrentMacOSVMs)"
+                )
             }
-            result.batteryPauseThreshold = threshold
+            result.compute = ComputeSettings(
+                operatingMode: compute?.operatingMode ?? current.compute?.operatingMode,
+                maxVMSlots: maxSlots,
+                networkMode: resolvedPolicy.mode,
+                egressTunnel: resolvedPolicy.egressTunnel
+            )
         }
         return result
     }
@@ -296,7 +431,15 @@ struct DeclarativeConfig: Codable, Equatable {
 
     /// Describe the current setup as a config file.
     static func export(runners: [Runner], settings: AppSettings) -> DeclarativeConfig {
-        DeclarativeConfig(
+        let computeSpec: ComputeSpec? = settings.compute.map { compute in
+            ComputeSpec(
+                operatingMode: compute.operatingMode,
+                maxVMSlots: compute.maxVMSlots,
+                networkMode: compute.networkMode,
+                egressTunnel: compute.egressTunnel
+            )
+        }
+        return DeclarativeConfig(
             version: 1,
             settings: SettingsSpec(
                 isolation: isolationName(settings.isolationMode) ?? "none",
@@ -317,7 +460,9 @@ struct DeclarativeConfig: Codable, Equatable {
                     image: runner.containerImage,
                     count: nil
                 )
-            }
+            },
+            compute: computeSpec,
+            egressTunnel: nil
         )
     }
 }
@@ -479,6 +624,9 @@ enum ConfigPlanner {
         }
         if old.batteryPauseThreshold != new.batteryPauseThreshold {
             changes.append("battery-threshold → \(new.batteryPauseThreshold)%")
+        }
+        if old.compute != new.compute {
+            changes.append("compute settings updated")
         }
         return changes
     }

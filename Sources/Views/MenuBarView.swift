@@ -65,6 +65,37 @@ struct MenuBarView: View {
                 .padding(.vertical, 4)
             }
 
+            if runnerManager.vmSlotSummary.totalVMs > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "desktopcomputer")
+                    Text("macOS VMs: \(runnerManager.vmSlotSummary.activeSlots)/\(runnerManager.vmSlotSummary.maxSlots) slots active (\(runnerManager.vmSlotSummary.totalVMs) total)")
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(.caption2)
+                .foregroundColor(runnerManager.vmSlotSummary.activeSlots > 0 ? .accentColor : .secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            }
+
+            if let posture = runnerManager.hostSecurityPosture {
+                HStack(spacing: 4) {
+                    Image(systemName: posture.tier2Eligible ? "lock.shield.fill" : "shield.lefthalf.filled")
+                    Text(posture.tier2Eligible
+                         ? "\(posture.highestEligibleTier.displayName) Ready"
+                         : "\(posture.highestEligibleTier.displayName) · Tier 2 blocked (\(posture.blockingReasons.count))")
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(.caption2)
+                .foregroundColor(posture.tier2Eligible ? .green : .secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .help(posture.blockingReasons.isEmpty
+                      ? "All Tier 2 Confidential host integrity checks passed."
+                      : "Blocking reasons: \(posture.blockingReasons.joined(separator: ", "))")
+            }
+
             Divider()
 
             // Actions
