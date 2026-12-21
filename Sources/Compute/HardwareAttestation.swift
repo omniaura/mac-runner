@@ -170,10 +170,15 @@ final class HardwareAttestationService: @unchecked Sendable {
         }
 
         let fm = FileManager.default
-        try fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: storageDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: storageDirectory.path)
 
         let lockFilePath = storageDirectory.appendingPathComponent("identity-key.lock").path
-        let lockFD = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+        let lockFD = open(lockFilePath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lockFD >= 0 else {
             throw HardwareAttestationError.keyGenerationFailed("Could not open lock file at '\(lockFilePath)'")
         }
@@ -191,7 +196,10 @@ final class HardwareAttestationService: @unchecked Sendable {
         if fm.fileExists(atPath: keyFileURL.path) {
             let data: Data
             do {
-                data = try Data(contentsOf: keyFileURL)
+                data = try HostSecurityVerifier.readRegularFileSafely(
+                    atPath: keyFileURL.path,
+                    maxBytes: 64 * 1024
+                )
             } catch {
                 throw HardwareAttestationError.keyGenerationFailed(
                     "Failed to read existing attestation identity at '\(keyFileURL.path)': \(error.localizedDescription)"
@@ -271,11 +279,56 @@ final class HardwareAttestationService: @unchecked Sendable {
         }
 
         let encoded = try JSONEncoder().encode(envelope)
-        try encoded.write(to: keyFileURL, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFileURL.path)
+        try Self.writePrivateFileAtomically(encoded, to: keyFileURL)
 
         cachedKey = created
         return created
+    }
+
+    /// Writes sensitive key material directly with `0o600` mode using `O_CREAT | O_EXCL | O_NOFOLLOW`,
+    /// `fsync`, and atomic `rename` so the key file is never briefly world-readable.
+    private static func writePrivateFileAtomically(_ data: Data, to destination: URL) throws {
+        let tmpURL = destination
+            .deletingLastPathComponent()
+            .appendingPathComponent(".identity-key.\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmpURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw HardwareAttestationError.keyGenerationFailed("Failed to create temp key file (errno \(errno))")
+        }
+        var closed = false
+        defer {
+            if !closed { Darwin.close(fd) }
+        }
+
+        let writeOK: Bool = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                written += n
+            }
+            return true
+        }
+        guard writeOK else {
+            Darwin.close(fd)
+            closed = true
+            _ = Darwin.unlink(tmpURL.path)
+            throw HardwareAttestationError.keyGenerationFailed("Failed writing attestation key file")
+        }
+        _ = Darwin.fsync(fd)
+        Darwin.close(fd)
+        closed = true
+
+        guard Darwin.rename(tmpURL.path, destination.path) == 0 else {
+            let code = errno
+            _ = Darwin.unlink(tmpURL.path)
+            throw HardwareAttestationError.keyGenerationFailed("Failed to commit attestation key file (errno \(code))")
+        }
     }
 
     var keyBacking: AttestationKeyBacking {
@@ -387,7 +440,13 @@ final class HardwareAttestationService: @unchecked Sendable {
 
     /// Cryptographically verifies an `AttestationReport` (and optional expected challenge nonce).
     static func verify(_ report: AttestationReport, expectedChallenge: String? = nil) -> Bool {
-        if let expectedChallenge, report.payload.challengeNonce != expectedChallenge {
+        if let expectedChallenge {
+            guard !expectedChallenge.isEmpty, report.payload.challengeNonce == expectedChallenge else {
+                return false
+            }
+        }
+        guard report.payload.schemaVersion >= 1,
+              report.payload.schemaVersion <= AttestationPayload.currentSchemaVersion else {
             return false
         }
         guard report.signatureAlgorithm == AttestationReport.defaultSignatureAlgorithm,
@@ -401,10 +460,13 @@ final class HardwareAttestationService: @unchecked Sendable {
         ) else {
             return false
         }
-        // Verify nodeId matches the public key fingerprint
-        guard let pubData = Data(base64Encoded: report.publicKeyBase64) else {
+        // Verify publicKeyPEM matches publicKeyBase64 (prevents PEM/x963 key confusion).
+        guard let pubData = Data(base64Encoded: report.publicKeyBase64),
+              let pemKey = try? P256.Signing.PublicKey(pemRepresentation: report.publicKeyPEM),
+              pemKey.x963Representation == pubData else {
             return false
         }
+        // Verify nodeId matches the public key fingerprint.
         let expectedHex = SHA256.hash(data: pubData).prefix(16).map { String(format: "%02x", $0) }.joined()
         return report.payload.nodeId == "node-\(expectedHex)"
     }
@@ -513,9 +575,15 @@ enum Tier2AttestationVerifier {
         var failures: [String] = []
         let payload = report.payload
 
-        // 1. Cryptographic signature, nodeId fingerprint, and challenge nonce binding
+        // 1. Cryptographic signature, schema version, nodeId fingerprint, and challenge nonce binding
+        if expectedChallenge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            failures.append("empty-expected-challenge")
+        }
         if payload.challengeNonce != expectedChallenge {
             failures.append("challenge-nonce-mismatch")
+        }
+        if policy.requiredTier >= .tier2Confidential && payload.schemaVersion < AttestationPayload.currentSchemaVersion {
+            failures.append("attestation-schema-version-downgraded")
         }
         if !HardwareAttestationService.verify(report, expectedChallenge: expectedChallenge) {
             failures.append("invalid-attestation-signature")

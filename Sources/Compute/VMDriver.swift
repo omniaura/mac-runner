@@ -1,7 +1,49 @@
+import Darwin
 import Foundation
 #if canImport(Virtualization)
 @preconcurrency import Virtualization
 #endif
+
+/// Inspectable summary of attached virtual hardware surfaces for a `VMProfile`,
+/// allowing deterministic verification of Tier 2 lockdown guarantees even in CI
+/// environments without Virtualization.framework entitlements.
+struct VMDeviceLockdownPlan: Sendable, Equatable {
+    var attachesHostDirectorySharing: Bool
+    var attachesClipboardConsole: Bool
+    var attachesSerialConsole: Bool
+    var attachesGraphicsFramebuffer: Bool
+    var attachesHIDInput: Bool
+    var attachesAudioOrCamera: Bool
+    var attachesUSBControllers: Bool
+    var attachesMemoryBalloon: Bool
+    var attachesNetworkInterface: Bool
+
+    var isTier2LockedDown: Bool {
+        !attachesHostDirectorySharing &&
+            !attachesClipboardConsole &&
+            !attachesSerialConsole &&
+            !attachesGraphicsFramebuffer &&
+            !attachesHIDInput &&
+            !attachesAudioOrCamera &&
+            !attachesUSBControllers &&
+            !attachesMemoryBalloon
+    }
+
+    static func plan(for profile: VMProfile) -> VMDeviceLockdownPlan {
+        let allowDisplay = profile.enableParavirtualizedGPU && profile.securityPolicy.allowHostFramebufferCapture
+        return VMDeviceLockdownPlan(
+            attachesHostDirectorySharing: false, // Never attached in multi-tenant VMs
+            attachesClipboardConsole: false,     // Zero VZSpiceAgent / console devices
+            attachesSerialConsole: false,        // Never attach host-logged serial ports
+            attachesGraphicsFramebuffer: allowDisplay,
+            attachesHIDInput: false,
+            attachesAudioOrCamera: false,
+            attachesUSBControllers: false,
+            attachesMemoryBalloon: false,
+            attachesNetworkInterface: profile.securityPolicy.networkPolicy.mode != .none
+        )
+    }
+}
 
 /// Protocol abstracting macOS VM execution backends (native `Virtualization.framework`,
 /// Tart/OCI-image runners, or in-memory mock drivers for tests).
@@ -183,10 +225,10 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         // Platform (Hardware Model + Machine Identifier + Auxiliary Storage)
         let platform = VZMacPlatformConfiguration()
         guard let modelPath = profile.hardwareModelPath,
-              let modelData = try? Data(contentsOf: URL(fileURLWithPath: modelPath)),
+              let modelData = try? HostSecurityVerifier.readRegularFileSafely(atPath: modelPath, maxBytes: 1 * 1024 * 1024),
               let loadedModel = VZMacHardwareModel(dataRepresentation: modelData) else {
             throw MacOSVMError.invalidProfile(
-                "A valid --hardware-model (VZMacHardwareModel data representation) is required to boot a macOS guest with Virtualization.framework"
+                "A valid non-symlink --hardware-model (VZMacHardwareModel data representation) is required to boot a macOS guest with Virtualization.framework"
             )
         }
         guard loadedModel.isSupported else {
@@ -196,9 +238,9 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         platform.machineIdentifier = VZMacMachineIdentifier()
 
         guard let auxPath = instance.auxiliaryStoragePath,
-              FileManager.default.fileExists(atPath: auxPath) else {
+              Self.isRegularNonSymlinkFileInside(auxPath, workspace: instance.workspaceDirectory) else {
             throw MacOSVMError.invalidProfile(
-                "A cloned auxiliary storage image (--aux-storage) is required to boot an installed macOS guest with Virtualization.framework"
+                "A cloned non-symlink auxiliary storage image (--aux-storage) inside the VM workspace is required to boot an installed macOS guest with Virtualization.framework"
             )
         }
         platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: URL(fileURLWithPath: auxPath))
@@ -216,10 +258,12 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         config.cpuCount = clampedCPUs
         config.memorySize = clampedMemory
 
+        let devicePlan = VMDeviceLockdownPlan.plan(for: profile)
+
         // Paravirtualized Metal GPU (required for Apple Silicon ML / MLX / Xcode workloads).
         // In Tier 2 Confidential mode (`allowHostFramebufferCapture == false`), attach zero
-        // host-capturable display / HID / audio surfaces.
-        if profile.enableParavirtualizedGPU && profile.securityPolicy.allowHostFramebufferCapture {
+        // host-capturable display / HID / audio / USB / balloon / console surfaces.
+        if devicePlan.attachesGraphicsFramebuffer {
             let graphics = VZMacGraphicsDeviceConfiguration()
             graphics.displays = [
                 VZMacGraphicsDisplayConfiguration(
@@ -231,18 +275,23 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
             config.graphicsDevices = [graphics]
         } else {
             config.graphicsDevices = []
-            config.keyboards = []
-            config.pointingDevices = []
-            config.audioDevices = []
         }
+        config.keyboards = []
+        config.pointingDevices = []
+        config.audioDevices = []
+        config.usbControllers = []
+        config.memoryBalloonDevices = []
 
-        // Ephemeral APFS-cloned disk storage
+        // Ephemeral APFS-cloned disk storage (verify non-symlink regular file inside VM workspace)
+        guard Self.isRegularNonSymlinkFileInside(instance.ephemeralDiskPath, workspace: instance.workspaceDirectory) else {
+            throw MacOSVMError.invalidProfile("Ephemeral VM disk image must be a regular non-symlink file inside the VM workspace")
+        }
         let diskURL = URL(fileURLWithPath: instance.ephemeralDiskPath)
         let diskAttachment = try VZDiskImageStorageDeviceAttachment(url: diskURL, readOnly: false)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
 
         // Network isolation (air-gapped omits NIC entirely; isolated/egressTunnel attaches NAT paired with pf rules)
-        if profile.securityPolicy.networkPolicy.mode != .none {
+        if devicePlan.attachesNetworkInterface {
             let networkDevice = VZVirtioNetworkDeviceConfiguration()
             networkDevice.attachment = VZNATNetworkDeviceAttachment()
             config.networkDevices = [networkDevice]
@@ -255,13 +304,25 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
 
         // STRICT MULTI-TENANT & TIER 2 INVARIANTS:
         // - Zero host folder mounts (`directorySharingDevices = []`)
-        // - Zero host-logged serial consoles when `allowSerialConsoleLogging == false`
+        // - Zero clipboard / virtio console sharing (`consoleDevices = []`)
+        // - Zero host-logged serial consoles (`serialPorts = []`)
+        // - Zero host-guest vsock channels (`socketDevices = []`)
         config.directorySharingDevices = []
-        if !profile.securityPolicy.allowSerialConsoleLogging {
-            config.serialPorts = []
-        }
+        config.consoleDevices = []
+        config.serialPorts = []
+        config.socketDevices = []
 
         return config
+    }
+
+    private static func isRegularNonSymlinkFileInside(_ filePath: String, workspace: String) -> Bool {
+        var st = stat()
+        guard lstat(filePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        let resolvedWorkspace = URL(fileURLWithPath: workspace).standardizedFileURL.resolvingSymlinksInPath().path
+        let resolvedFile = URL(fileURLWithPath: filePath).standardizedFileURL.resolvingSymlinksInPath().path
+        return resolvedFile.hasPrefix(resolvedWorkspace + "/")
     }
 }
 #else

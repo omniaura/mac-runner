@@ -87,13 +87,13 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
     func validate() throws {
         guard Self.isValidInterfaceName(interfaceName) else {
             throw MacOSVMError.networkIsolationFailed(
-                "Invalid tunnel interface name '\(interfaceName)' (must be 1-15 characters matching ^[A-Za-z][A-Za-z0-9._-]*$)"
+                "Invalid tunnel interface name '\(interfaceName)' (must match ^[a-z]{2,8}[0-9]{1,3}$ and not be loopback)"
             )
         }
         if let endpoint, !endpoint.isEmpty {
             guard Self.isValidEndpoint(endpoint) else {
                 throw MacOSVMError.networkIsolationFailed(
-                    "Invalid tunnel endpoint '\(endpoint)' (expected host:port without whitespace)"
+                    "Invalid tunnel endpoint '\(endpoint)' (expected host:port with port 1-65535 and no whitespace)"
                 )
             }
         }
@@ -110,17 +110,56 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
                 throw MacOSVMError.networkIsolationFailed("Invalid DNS IP '\(dns)' in egress_tunnel.dns")
             }
         }
+        if let configPath, !configPath.isEmpty {
+            guard configPath.hasPrefix("/"),
+                  !configPath.contains("\0"),
+                  !URL(fileURLWithPath: configPath).pathComponents.contains("..") else {
+                throw MacOSVMError.networkIsolationFailed("Invalid egress_tunnel.config-path")
+            }
+        }
     }
 
+    /// Strict BSD/macOS interface name validation (`^[a-z]{2,8}[0-9]{1,3}$`, rejecting loopback `lo*`)
+    /// so untrusted config cannot inject pf keywords, shell metacharacters, or arbitrary interface expressions.
     static func isValidInterfaceName(_ name: String) -> Bool {
-        // Darwin IFNAMSIZ is 16 bytes including the trailing NUL, so names are at most 15 chars.
-        !name.isEmpty && name.count <= 15 &&
-            name.range(of: #"^[A-Za-z][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil
+        guard !name.isEmpty, name.count <= 15 else { return false }
+        guard !name.hasPrefix("lo") else { return false }
+        return name.range(of: #"^[a-z]{2,8}[0-9]{1,3}$"#, options: .regularExpression) != nil
     }
 
+    /// Validates `host:port` or `[ipv6]:port` endpoints with port in `1...65535` and zero whitespace/metacharacters.
     static func isValidEndpoint(_ endpoint: String) -> Bool {
-        guard !endpoint.contains(where: \.isWhitespace) else { return false }
-        return endpoint.range(of: #"^[A-Za-z0-9.\[\]:-]+:[0-9]{1,5}$"#, options: .regularExpression) != nil
+        guard !endpoint.isEmpty,
+              endpoint.utf8.count <= 255,
+              !endpoint.contains(where: \.isWhitespace),
+              !endpoint.hasPrefix("-") else {
+            return false
+        }
+        guard let lastColon = endpoint.lastIndex(of: ":") else { return false }
+        let hostPart = String(endpoint[..<lastColon])
+        let portPart = String(endpoint[endpoint.index(after: lastColon)...])
+        guard !portPart.isEmpty,
+              portPart.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+              let port = Int(portPart),
+              (1...65535).contains(port) else {
+            return false
+        }
+        if hostPart.hasPrefix("[") && hostPart.hasSuffix("]") {
+            let ipv6 = String(hostPart.dropFirst().dropLast())
+            return isValidIPv6(ipv6)
+        }
+        if hostPart.contains(":") {
+            // Unbracketed IPv6 or extra colon is ambiguous/invalid
+            return false
+        }
+        if isValidIPv4(hostPart) {
+            return true
+        }
+        // RFC 1123 hostname (labels of alnum/hyphen, no leading/trailing hyphen or dot)
+        return hostPart.range(
+            of: #"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"#,
+            options: .regularExpression
+        ) != nil
     }
 
     static func isValidCIDR(_ cidr: String) -> Bool {
@@ -273,9 +312,12 @@ enum PacketFilterRuleGenerator {
     ]
 
     static let linkLocalAndLoopbackCIDRs = [
+        "0.0.0.0/8",
         "127.0.0.0/8",
         "169.254.0.0/16",
+        "::/128",
         "::1/128",
+        "::ffff:0:0/96",
         "fe80::/10"
     ]
 
@@ -284,10 +326,19 @@ enum PacketFilterRuleGenerator {
         "ff02::fb/128"
     ]
 
+    /// Strict validation for `pf` anchor names to prevent argument/rule injection.
+    static func isValidAnchorName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 128, !name.contains("..") else { return false }
+        return name.range(of: #"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$"#, options: .regularExpression) != nil
+    }
+
     /// Renders a `pf` anchor ruleset for the given `VMNetworkPolicy`.
     /// Returns an empty ruleset comment when `mode == .none` (no guest NIC attached).
     static func generateRules(for policy: VMNetworkPolicy, vmID: UUID? = nil) throws -> String {
         try policy.validate()
+        guard isValidAnchorName(anchorName) else {
+            throw MacOSVMError.networkIsolationFailed("Invalid pf anchor name '\(anchorName)'")
+        }
 
         var lines: [String] = [
             "# Generated by mac-runner host-safe network isolation",
@@ -321,9 +372,14 @@ enum PacketFilterRuleGenerator {
         }
 
         lines.append("table <mac_runner_blocked_lan> const { \(blockedCIDRs.joined(separator: ", ")) }")
+        if policy.mode == .egressTunnel, let tunnel = policy.egressTunnel, !tunnel.dnsServers.isEmpty {
+            lines.append("table <mac_runner_tunnel_dns> const { \(tunnel.dnsServers.joined(separator: ", ")) }")
+        }
         lines.append("")
-        lines.append("# Block guest-to-host LAN, RFC1918, CGNAT, multicast, link-local, and loopback scanning")
+        lines.append("# Block guest-to-host LAN, RFC1918, CGNAT, multicast, link-local, IPv4-mapped IPv6, and loopback scanning")
         lines.append("block drop in quick on \(iface) from any to <mac_runner_blocked_lan>")
+        lines.append("# Block guest access to any IP assigned directly to the host (including public/bridge IPs)")
+        lines.append("block drop in quick on \(iface) from any to (self)")
 
         if policy.blockMDNS {
             lines.append("# Block mDNS / Bonjour discovery on UDP 5353")
@@ -332,6 +388,11 @@ enum PacketFilterRuleGenerator {
 
         if policy.mode == .egressTunnel, let tunnel = policy.egressTunnel {
             lines.append("")
+            if !tunnel.dnsServers.isEmpty {
+                lines.append("# Prevent DNS leaks outside configured tunnel DNS servers")
+                lines.append("block drop in quick on \(iface) proto { tcp, udp } from any to !<mac_runner_tunnel_dns> port 53")
+                lines.append("block drop in quick on \(iface) proto { tcp, udp } from any to !<mac_runner_tunnel_dns> port 853")
+            }
             lines.append("# Route guest outbound egress through \(tunnel.provider.rawValue) tunnel (\(tunnel.interfaceName))")
             for cidr in tunnel.allowedIPs {
                 let family = cidr.contains(":") ? "inet6" : "inet"
@@ -356,6 +417,8 @@ protocol NetworkCommandExecuting: Sendable {
 }
 
 struct SystemPfctlExecutor: NetworkCommandExecuting {
+    private static let pfctlTimeoutSeconds: TimeInterval = 10.0
+
     func runPfctl(arguments: [String], stdin: String?) throws -> (exitCode: Int32, output: String) {
         let process = Process()
         if geteuid() == 0 {
@@ -366,27 +429,63 @@ struct SystemPfctlExecutor: NetworkCommandExecuting {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
             process.arguments = ["-n", "/sbin/pfctl"] + arguments
         }
+        process.environment = ProcessExecutor.minimalSystemEnvironment
 
         let outPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = outPipe
 
-        if let stdin {
-            let inPipe = Pipe()
-            process.standardInput = inPipe
-            try process.run()
-            if let data = stdin.data(using: .utf8) {
-                inPipe.fileHandleForWriting.write(data)
-            }
-            inPipe.fileHandleForWriting.closeFile()
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+
+        let inPipe: Pipe?
+        if stdin != nil {
+            let p = Pipe()
+            process.standardInput = p
+            inPipe = p
         } else {
-            try process.run()
+            inPipe = nil
         }
 
-        process.waitUntilExit()
-        let output = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        try process.run()
+
+        // Drain stdout/stderr concurrently to avoid 64KB pipe deadlock.
+        let outputBox = PfctlOutputBox()
+        let drained = DispatchSemaphore(value: 0)
+        let readHandle = outPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            outputBox.set(readHandle.readDataToEndOfFile())
+            drained.signal()
+        }
+
+        if let stdin, let inPipe {
+            if let data = stdin.data(using: .utf8) {
+                try? inPipe.fileHandleForWriting.write(contentsOf: data)
+            }
+            try? inPipe.fileHandleForWriting.close()
+        }
+
+        if finished.wait(timeout: .now() + Self.pfctlTimeoutSeconds) == .timedOut {
+            process.terminate()
+            if finished.wait(timeout: .now() + 1.0) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + 1.0)
+            }
+            _ = drained.wait(timeout: .now() + 1.0)
+            return (-1, "pfctl timed out after \(Self.pfctlTimeoutSeconds)s")
+        }
+
+        _ = drained.wait(timeout: .now() + 2.0)
+        let output = String(decoding: outputBox.get(), as: UTF8.self)
         return (process.terminationStatus, output)
     }
+}
+
+private final class PfctlOutputBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    func set(_ newData: Data) { lock.lock(); data = newData; lock.unlock() }
+    func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
 }
 
 /// Applies and tears down host-safe `pf` isolation rules for ephemeral macOS VMs.
@@ -440,6 +539,9 @@ actor NetworkIsolationService {
 
         // 3. Load the per-VM anchor ruleset.
         let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
+        guard PacketFilterRuleGenerator.isValidAnchorName(anchor) else {
+            throw MacOSVMError.networkIsolationFailed("Invalid per-VM pf anchor '\(anchor)'")
+        }
         let loadResult: (exitCode: Int32, output: String)
         do {
             loadResult = try executor.runPfctl(arguments: ["-a", anchor, "-f", "-"], stdin: rules)
@@ -512,13 +614,19 @@ actor NetworkIsolationService {
     }
 
     /// Extracts the reference token printed by `pfctl -E` (e.g. `Token : 1234567890`).
+    /// Strictly validates token format to prevent flag injection into `pfctl -X`.
     static func parsePfEnableToken(from output: String) -> String? {
         for line in output.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.lowercased().hasPrefix("token"),
                let colon = trimmed.firstIndex(of: ":") {
                 let value = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                if !value.isEmpty { return value }
+                if !value.isEmpty,
+                   !value.hasPrefix("-"),
+                   value.count <= 64,
+                   value.range(of: #"^[0-9A-Za-z_]+$"#, options: .regularExpression) != nil {
+                    return value
+                }
             }
         }
         return nil

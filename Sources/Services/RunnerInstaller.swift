@@ -158,15 +158,18 @@ class RunnerInstaller {
         )
     }
 
-    func configureRunner(
-        at directory: String,
+    /// Safely builds a shell command for `./config.sh` with POSIX single-quoting on every argument
+    /// so untrusted runner names, labels, URLs, or tokens cannot inject shell commands.
+    static func configureRunnerCommand(
+        directory: String,
         target: RunnerTarget,
         registrationToken: String,
         name: String,
-        labels: [String],
-        isolation: IsolationMode = .none
-    ) async throws {
-        // Build config command
+        labels: [String]
+    ) -> String {
+        func shellQuote(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
         var args = [
             "./config.sh",
             "--url", target.registrationURL,
@@ -175,14 +178,29 @@ class RunnerInstaller {
             "--unattended",
             "--replace"
         ]
-
         if !labels.isEmpty {
             args.append("--labels")
             args.append(labels.joined(separator: ","))
         }
+        let quotedArgs = args.map(shellQuote).joined(separator: " ")
+        return "cd \(shellQuote(directory)) && \(quotedArgs)"
+    }
 
-        let escapedDir = directory.replacingOccurrences(of: "'", with: "'\\''")
-        let configCommand = "cd '\(escapedDir)' && \(args.joined(separator: " "))"
+    func configureRunner(
+        at directory: String,
+        target: RunnerTarget,
+        registrationToken: String,
+        name: String,
+        labels: [String],
+        isolation: IsolationMode = .none
+    ) async throws {
+        let configCommand = Self.configureRunnerCommand(
+            directory: directory,
+            target: target,
+            registrationToken: registrationToken,
+            name: name,
+            labels: labels
+        )
 
         let process: Process
         let pipe = Pipe()
@@ -192,9 +210,12 @@ class RunnerInstaller {
             process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/bash")
             process.arguments = ["-c", configCommand]
-            process.environment = RunnerEnvironment.environment(enableGUI: false)
+            process.environment = ProcessExecutor.scrubbedEnvironment(from: RunnerEnvironment.environment(enableGUI: false))
 
         case .dedicatedUser(let username):
+            guard UserIsolationService.isValidUsername(username) else {
+                throw InstallerError.configurationFailed("Invalid service username")
+            }
             // Run config.sh as the service user
             process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
@@ -203,6 +224,7 @@ class RunnerInstaller {
                 shell: "/bin/bash",
                 command: configCommand
             )
+            process.environment = ProcessExecutor.scrubbedEnvironment()
         }
 
         process.standardOutput = pipe
@@ -214,7 +236,10 @@ class RunnerInstaller {
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
-            let output = String(data: outputData, encoding: .utf8) ?? ""
+            var output = String(data: outputData, encoding: .utf8) ?? ""
+            if !registrationToken.isEmpty {
+                output = output.replacingOccurrences(of: registrationToken, with: "[REDACTED]")
+            }
             throw InstallerError.configurationFailed(output)
         }
 
@@ -316,6 +341,7 @@ class RunnerInstaller {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         process.arguments = ["-xzf", path, "-C", directory]
+        process.environment = ProcessExecutor.minimalSystemEnvironment
 
         try process.run()
         process.waitUntilExit()

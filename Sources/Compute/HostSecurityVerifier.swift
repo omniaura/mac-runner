@@ -65,9 +65,9 @@ struct SIPStatus: Codable, Sendable, Equatable {
     /// Verification source (e.g. `csr_get_active_config+csrutil`).
     var source: String
 
-    /// Strict Tier 2 requirement: SIP enabled AND raw kernel config == 0 (when readable) AND no relaxed flags.
+    /// Strict Tier 2 requirement: SIP enabled AND raw kernel config == 0 AND no relaxed flags.
     var isStrictlyEnabled: Bool {
-        isEnabled && (rawConfig == nil || rawConfig == 0) && relaxedFlags.isEmpty
+        isEnabled && rawConfig == 0 && relaxedFlags.isEmpty
     }
 
     /// Decodes known Apple Darwin `csr_config_t` relaxation bits.
@@ -138,6 +138,57 @@ struct CodeSignaturePosture: Codable, Sendable, Equatable {
     var binarySHA256: String?
     var executablePath: String?
     var validationError: String?
+    /// True if dangerous Hardened Runtime bypass entitlements (`allow-dyld-environment-variables`,
+    /// `disable-library-validation`, `allow-unsigned-executable-memory`, `cs.debugger`) are set.
+    var hasDangerousDYLDEntitlements: Bool
+    /// True when the certificate chain validates against Apple's signing authority (`anchor apple generic`).
+    var signingAuthorityValid: Bool
+    /// True if any `DYLD_*` dynamic-linker injection variable is present in the live process environment.
+    var dyldEnvironmentInjected: Bool
+
+    init(
+        isValid: Bool,
+        isHardenedRuntime: Bool,
+        hasGetTaskAllow: Bool,
+        isAdHocSigned: Bool,
+        teamIdentifier: String?,
+        signingIdentifier: String?,
+        binarySHA256: String?,
+        executablePath: String?,
+        validationError: String?,
+        hasDangerousDYLDEntitlements: Bool = false,
+        signingAuthorityValid: Bool = true,
+        dyldEnvironmentInjected: Bool = false
+    ) {
+        self.isValid = isValid
+        self.isHardenedRuntime = isHardenedRuntime
+        self.hasGetTaskAllow = hasGetTaskAllow
+        self.isAdHocSigned = isAdHocSigned
+        self.teamIdentifier = teamIdentifier
+        self.signingIdentifier = signingIdentifier
+        self.binarySHA256 = binarySHA256
+        self.executablePath = executablePath
+        self.validationError = validationError
+        self.hasDangerousDYLDEntitlements = hasDangerousDYLDEntitlements
+        self.signingAuthorityValid = signingAuthorityValid
+        self.dyldEnvironmentInjected = dyldEnvironmentInjected
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isValid = try c.decode(Bool.self, forKey: .isValid)
+        isHardenedRuntime = try c.decode(Bool.self, forKey: .isHardenedRuntime)
+        hasGetTaskAllow = try c.decode(Bool.self, forKey: .hasGetTaskAllow)
+        isAdHocSigned = try c.decode(Bool.self, forKey: .isAdHocSigned)
+        teamIdentifier = try c.decodeIfPresent(String.self, forKey: .teamIdentifier)
+        signingIdentifier = try c.decodeIfPresent(String.self, forKey: .signingIdentifier)
+        binarySHA256 = try c.decodeIfPresent(String.self, forKey: .binarySHA256)
+        executablePath = try c.decodeIfPresent(String.self, forKey: .executablePath)
+        validationError = try c.decodeIfPresent(String.self, forKey: .validationError)
+        hasDangerousDYLDEntitlements = try c.decodeIfPresent(Bool.self, forKey: .hasDangerousDYLDEntitlements) ?? false
+        signingAuthorityValid = try c.decodeIfPresent(Bool.self, forKey: .signingAuthorityValid) ?? true
+        dyldEnvironmentInjected = try c.decodeIfPresent(Bool.self, forKey: .dyldEnvironmentInjected) ?? false
+    }
 }
 
 /// Apple MDM / Automated Device Enrollment (ADE/DEP) and Managed Device Attestation posture.
@@ -202,12 +253,21 @@ enum ManagedDeviceAttestationVerifier {
     }
 
     /// Evaluates a Managed Device Attestation certificate chain against either pinned root anchors
-    /// (recommended for Apple Enterprise / ACME attestation CAs) or the system trust store.
+    /// (required when `strictProductionMode == true`) or the system trust store.
+    ///
+    /// Security checks enforced:
+    /// - Full cryptographic signature chain evaluation via `SecTrustEvaluateWithError`
+    /// - Explicit `notBefore` / `notAfter` validity window check on every certificate in the chain
+    /// - Explicit Basic Constraints (`CA == true`) check on every non-leaf issuer certificate
+    /// - Minimum key strength check on the leaf public key (RSA >= 2048 bits or EC >= 256 bits)
+    /// - In `strictProductionMode`: requires pinned root anchors and rejects self-signed single-cert leaf==root chains
+    /// - Hardware identifier binding verified against parsed X.509 subject/SAN/extension fields
     static func verifyCertificateChain(
         leafAndIntermediatesData: Data,
         pinnedRootsData: Data? = nil,
         expectedHardwareIdentifier: String? = nil,
-        evaluationDate: Date? = nil
+        evaluationDate: Date? = nil,
+        strictProductionMode: Bool = false
     ) -> ManagedDeviceAttestationResult {
         let chain = parseCertificates(from: leafAndIntermediatesData)
         guard let leaf = chain.first else {
@@ -225,71 +285,92 @@ enum ManagedDeviceAttestationVerifier {
         let leafSHA256 = SHA256.hash(data: leafDER).map { String(format: "%02x", $0) }.joined()
         let subjectSummary = SecCertificateCopySubjectSummary(leaf) as String?
 
-        let policy = SecPolicyCreateBasicX509()
-        var trustRef: SecTrust?
-        let createStatus = SecTrustCreateWithCertificates(chain as CFArray, policy, &trustRef)
-        guard createStatus == errSecSuccess, let trust = trustRef else {
-            return ManagedDeviceAttestationResult(
+        func fail(_ message: String, hwBound: Bool = false) -> ManagedDeviceAttestationResult {
+            ManagedDeviceAttestationResult(
                 isValid: false,
                 leafSubjectCommonName: subjectSummary,
                 leafSHA256: leafSHA256,
                 chainLength: chain.count,
-                hardwareBindingVerified: false,
-                errorMessage: "SecTrustCreateWithCertificates failed (OSStatus \(createStatus))"
+                hardwareBindingVerified: hwBound,
+                errorMessage: message
             )
         }
 
+        if strictProductionMode && pinnedRootsData == nil {
+            return fail("Strict production MDM attestation requires pinned root CA anchors")
+        }
+
+        // Verify leaf public key meets minimum cryptographic strength.
+        if let keyError = validateLeafPublicKeyStrength(leaf) {
+            return fail(keyError)
+        }
+
+        let policy = SecPolicyCreateBasicX509()
+        var trustRef: SecTrust?
+        let createStatus = SecTrustCreateWithCertificates(chain as CFArray, policy, &trustRef)
+        guard createStatus == errSecSuccess, let trust = trustRef else {
+            return fail("SecTrustCreateWithCertificates failed (OSStatus \(createStatus))")
+        }
+
+        var pinnedAnchors: [SecCertificate] = []
         if let pinnedRootsData {
             let anchors = parseCertificates(from: pinnedRootsData)
             guard !anchors.isEmpty else {
-                return ManagedDeviceAttestationResult(
-                    isValid: false,
-                    leafSubjectCommonName: subjectSummary,
-                    leafSHA256: leafSHA256,
-                    chainLength: chain.count,
-                    hardwareBindingVerified: false,
-                    errorMessage: "Pinned root certificate data contained no valid X.509 anchors"
-                )
+                return fail("Pinned root certificate data contained no valid X.509 anchors")
             }
+            pinnedAnchors = anchors
             SecTrustSetAnchorCertificates(trust, anchors as CFArray)
             SecTrustSetAnchorCertificatesOnly(trust, true)
         }
 
-        if let evaluationDate {
-            SecTrustSetVerifyDate(trust, evaluationDate as CFDate)
-        }
+        let evalDate = evaluationDate ?? Date()
+        SecTrustSetVerifyDate(trust, evalDate as CFDate)
 
         var cfError: CFError?
         let trusted = SecTrustEvaluateWithError(trust, &cfError)
         guard trusted else {
             let msg = (cfError as Error?)?.localizedDescription ?? "Certificate chain failed X.509 trust evaluation"
-            return ManagedDeviceAttestationResult(
-                isValid: false,
-                leafSubjectCommonName: subjectSummary,
-                leafSHA256: leafSHA256,
-                chainLength: chain.count,
-                hardwareBindingVerified: false,
-                errorMessage: msg
-            )
+            return fail(msg)
         }
 
-        // Verify optional hardware-attestation metadata binding (e.g. device serial, UDID, or node ID
-        // encoded in leaf subject summary or DER payload).
+        // Inspect the full evaluated certificate chain returned by Security.framework.
+        let evaluatedChain = (SecTrustCopyCertificateChain(trust) as? [SecCertificate]) ?? chain
+        guard !evaluatedChain.isEmpty else {
+            return fail("Evaluated X.509 certificate chain is empty")
+        }
+
+        // In strict production mode, reject self-signed leaf certificates where the leaf itself
+        // is the only certificate / anchor (must be issued by a distinct CA anchor).
+        if strictProductionMode {
+            let anchorDERs = Set(pinnedAnchors.map { SecCertificateCopyData($0) as Data })
+            if evaluatedChain.count < 2 || anchorDERs.contains(leafDER) {
+                return fail("Strict production mode rejects self-signed leaf certificates; must chain to a distinct CA root")
+            }
+        }
+
+        // Explicitly verify validity period (notBefore <= evalDate <= notAfter) on every cert in the chain
+        // and Basic Constraints (CA:TRUE) on every non-leaf issuer certificate.
+        for (index, cert) in evaluatedChain.enumerated() {
+            if let dateErr = validateValidityDates(cert, at: evalDate) {
+                return fail("Certificate[\(index)] \(dateErr)")
+            }
+            if index > 0 {
+                if !isCACertificate(cert) {
+                    return fail("Non-leaf certificate[\(index)] lacks CA Basic Constraints")
+                }
+            }
+        }
+
+        // Verify optional hardware-attestation metadata binding (device serial / UDID / CN / SAN).
         let hardwareBound: Bool
         if let expected = expectedHardwareIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
            !expected.isEmpty {
-            let inSubject = subjectSummary?.localizedCaseInsensitiveContains(expected) == true
-            let inDER = expected.data(using: .utf8).map { leafDER.range(of: $0) != nil } ?? false
-            hardwareBound = inSubject || inDER
+            guard expected.count >= 4 else {
+                return fail("Expected hardware identifier must be at least 4 characters")
+            }
+            hardwareBound = certificate(leaf, bindsHardwareIdentifier: expected, subjectSummary: subjectSummary)
             if !hardwareBound {
-                return ManagedDeviceAttestationResult(
-                    isValid: false,
-                    leafSubjectCommonName: subjectSummary,
-                    leafSHA256: leafSHA256,
-                    chainLength: chain.count,
-                    hardwareBindingVerified: false,
-                    errorMessage: "Attestation leaf certificate does not bind expected hardware identifier '\(expected)'"
-                )
+                return fail("Attestation leaf certificate does not bind expected hardware identifier")
             }
         } else {
             hardwareBound = true
@@ -299,10 +380,122 @@ enum ManagedDeviceAttestationVerifier {
             isValid: true,
             leafSubjectCommonName: subjectSummary,
             leafSHA256: leafSHA256,
-            chainLength: chain.count,
+            chainLength: evaluatedChain.count,
             hardwareBindingVerified: hardwareBound,
             errorMessage: nil
         )
+    }
+
+    private static func validateLeafPublicKeyStrength(_ cert: SecCertificate) -> String? {
+        guard let pubKey = SecCertificateCopyKey(cert),
+              let attrs = SecKeyCopyAttributes(pubKey) as? [String: Any] else {
+            return "Unable to extract public key from leaf certificate"
+        }
+        let keyType = attrs[kSecAttrKeyType as String] as? String
+        let keyBits = attrs[kSecAttrKeySizeInBits as String] as? Int ?? 0
+        if keyType == (kSecAttrKeyTypeRSA as String) {
+            if keyBits < 2048 {
+                return "Leaf RSA public key too weak (\(keyBits) bits; minimum 2048)"
+            }
+        } else if keyType == (kSecAttrKeyTypeECSECPrimeRandom as String) {
+            if keyBits < 256 {
+                return "Leaf EC public key too weak (\(keyBits) bits; minimum 256)"
+            }
+        } else if keyBits < 256 {
+            return "Leaf public key strength insufficient (\(keyBits) bits)"
+        }
+        return nil
+    }
+
+    private static func validateValidityDates(_ cert: SecCertificate, at date: Date) -> String? {
+        let keys: [CFString] = [kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter]
+        guard let values = SecCertificateCopyValues(cert, keys as CFArray, nil) as? [String: Any] else {
+            return "failed to parse X.509 validity dates"
+        }
+        let notBefore = extractDate(from: values[kSecOIDX509V1ValidityNotBefore as String])
+        let notAfter = extractDate(from: values[kSecOIDX509V1ValidityNotAfter as String])
+        guard let notBefore, let notAfter else {
+            return "missing notBefore or notAfter validity timestamp"
+        }
+        if date < notBefore {
+            return "is not yet valid (notBefore in the future)"
+        }
+        if date > notAfter {
+            return "has expired (notAfter in the past)"
+        }
+        return nil
+    }
+
+    private static func extractDate(from entry: Any?) -> Date? {
+        guard let dict = entry as? [String: Any], let raw = dict[kSecPropertyKeyValue as String] else {
+            return nil
+        }
+        if let date = raw as? Date {
+            return date
+        }
+        if let num = raw as? NSNumber {
+            // Security.framework encodes X.509 validity dates as CFAbsoluteTime (seconds since 2001-01-01).
+            return Date(timeIntervalSinceReferenceDate: num.doubleValue)
+        }
+        return nil
+    }
+
+    private static func isCACertificate(_ cert: SecCertificate) -> Bool {
+        let keys: [CFString] = [kSecOIDBasicConstraints]
+        guard let values = SecCertificateCopyValues(cert, keys as CFArray, nil) as? [String: Any],
+              let bcDict = values[kSecOIDBasicConstraints as String] as? [String: Any],
+              let items = bcDict[kSecPropertyKeyValue as String] as? [[String: Any]] else {
+            return false
+        }
+        for item in items {
+            let label = (item[kSecPropertyKeyLabel as String] as? String)?.lowercased() ?? ""
+            if label.contains("certificate authority") || label == "ca" {
+                if let strVal = item[kSecPropertyKeyValue as String] as? String {
+                    let v = strVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return v == "yes" || v == "true" || v == "1"
+                }
+                if let boolVal = item[kSecPropertyKeyValue as String] as? Bool {
+                    return boolVal
+                }
+                if let numVal = item[kSecPropertyKeyValue as String] as? NSNumber {
+                    return numVal.boolValue
+                }
+            }
+        }
+        return false
+    }
+
+    /// Checks hardware identifier binding against structured X.509 Subject / SAN / Apple Attestation
+    /// fields rather than matching arbitrary bytes in the raw certificate signature.
+    private static func certificate(
+        _ cert: SecCertificate,
+        bindsHardwareIdentifier expected: String,
+        subjectSummary: String?
+    ) -> Bool {
+        if let subjectSummary, subjectSummary.localizedCaseInsensitiveContains(expected) {
+            return true
+        }
+        let keys: [CFString] = [kSecOIDX509V1SubjectName, kSecOIDSubjectAltName]
+        guard let values = SecCertificateCopyValues(cert, keys as CFArray, nil) as? [String: Any] else {
+            return false
+        }
+        return containsStructuredString(values, matching: expected)
+    }
+
+    private static func containsStructuredString(_ value: Any, matching needle: String) -> Bool {
+        if let s = value as? String {
+            return s.localizedCaseInsensitiveContains(needle)
+        }
+        if let d = value as? Data, let s = String(data: d, encoding: .utf8) {
+            return s.localizedCaseInsensitiveContains(needle)
+        }
+        if let arr = value as? [Any] {
+            return arr.contains { containsStructuredString($0, matching: needle) }
+        }
+        if let dict = value as? [String: Any] {
+            return dict.values.contains { containsStructuredString($0, matching: needle) }
+        }
+        return false
     }
 }
 
@@ -393,7 +586,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             reasons.append("boot-security-downgraded:\(bootSecurity.rawValue)")
         }
 
-        // 4. Valid code signature + Hardened Runtime + no get-task-allow
+        // 4. Valid code signature + Hardened Runtime + no get-task-allow + non-ad-hoc + Apple signing authority + no DYLD bypasses
         if !codeSignature.isValid {
             reasons.append("code-signature-invalid")
         }
@@ -402,6 +595,18 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         }
         if codeSignature.hasGetTaskAllow {
             reasons.append("get-task-allow-entitlement-present")
+        }
+        if codeSignature.isAdHocSigned {
+            reasons.append("code-signature-ad-hoc-not-allowed")
+        }
+        if !codeSignature.signingAuthorityValid {
+            reasons.append("code-signature-authority-untrusted")
+        }
+        if codeSignature.hasDangerousDYLDEntitlements {
+            reasons.append("dangerous-dyld-entitlement-present")
+        }
+        if codeSignature.dyldEnvironmentInjected {
+            reasons.append("dyld-environment-injection-detected")
         }
 
         // 5. Anti-tamper: no debugger attached (P_TRACED)
@@ -534,12 +739,13 @@ enum HostSecurityVerifier {
         let sip = checkSIP()
         let ssv = checkSSV()
         let (bootPolicy, bootSource) = checkBootSecurityPolicy()
-        let codeSig = checkCodeSignatureSelf()
+        let codeSig = checkCodeSignatureSelf(expectedTeamID: expectedTeamID)
         let debuggerAttached = antiTamper.isDebuggerAttached()
         let mdm = checkMDMPosture(
             attestationCertPath: mdmAttestationCertPath,
             pinnedRootCertPath: mdmPinnedRootCertPath,
-            expectedHardwareIdentifier: expectedHardwareIdentifier
+            expectedHardwareIdentifier: expectedHardwareIdentifier,
+            strictProductionMode: mdmPinnedRootCertPath != nil
         )
         let seAvailable = SecureEnclave.isAvailable
         let seKeyBacked: Bool
@@ -759,13 +965,34 @@ enum HostSecurityVerifier {
 
     // MARK: - 4. Hardened Runtime & Code Signature Self-Check
 
-    static func checkCodeSignatureSelf() -> CodeSignaturePosture {
-        let execPath = currentExecutablePath()
-        let binaryDigest = execPath.flatMap { sha256OfFile(atPath: $0) }
+    private static let dangerousDYLDEntitlementKeys: [String] = [
+        "com.apple.security.cs.allow-dyld-environment-variables",
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.cs.allow-unsigned-executable-memory",
+        "com.apple.security.cs.debugger"
+    ]
+
+    /// Detects whether any `DYLD_*` dynamic-linker injection variables exist in `environment`.
+    static func hasInjectedDYLDEnvironment(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        environment.keys.contains { key in
+            let upper = key.uppercased()
+            return upper == "DYLD_INSERT_LIBRARIES" ||
+                upper == "DYLD_FRAMEWORK_PATH" ||
+                upper == "DYLD_LIBRARY_PATH" ||
+                upper == "DYLD_FALLBACK_LIBRARY_PATH" ||
+                upper == "DYLD_IMAGE_SUFFIX"
+        }
+    }
+
+    static func checkCodeSignatureSelf(expectedTeamID: String? = nil) -> CodeSignaturePosture {
+        let dyldInjected = hasInjectedDYLDEnvironment()
 
         var selfCode: SecCode?
         let copySelfStatus = SecCodeCopySelf(SecCSFlags(), &selfCode)
         guard copySelfStatus == errSecSuccess, let code = selfCode else {
+            let fallbackPath = currentExecutablePath()
             return CodeSignaturePosture(
                 isValid: false,
                 isHardenedRuntime: false,
@@ -773,21 +1000,42 @@ enum HostSecurityVerifier {
                 isAdHocSigned: false,
                 teamIdentifier: nil,
                 signingIdentifier: nil,
-                binarySHA256: binaryDigest,
-                executablePath: execPath,
-                validationError: "SecCodeCopySelf failed (OSStatus \(copySelfStatus))"
+                binarySHA256: fallbackPath.flatMap { sha256OfFile(atPath: $0) },
+                executablePath: fallbackPath,
+                validationError: "SecCodeCopySelf failed (OSStatus \(copySelfStatus))",
+                hasDangerousDYLDEntitlements: false,
+                signingAuthorityValid: false,
+                dyldEnvironmentInjected: dyldInjected
             )
         }
 
         var validityError: Unmanaged<CFError>?
-        let validStatus = SecCodeCheckValidityWithErrors(code, SecCSFlags(), nil, &validityError)
+        let strictFlags = SecCSFlags(rawValue: kSecCSStrictValidate)
+        let validStatus = SecCodeCheckValidityWithErrors(code, strictFlags, nil, &validityError)
         let isValid = (validStatus == errSecSuccess)
-        let errorMsg: String? = isValid
+        var errorMsg: String? = isValid
             ? nil
             : ((validityError?.takeRetainedValue() as Error?)?.localizedDescription ?? "SecCodeCheckValidityWithErrors failed (OSStatus \(validStatus))")
 
         var staticCode: SecStaticCode?
         let staticStatus = SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode)
+
+        // Resolve the authoritative on-disk Mach-O path directly from Security.framework
+        // (never trusting argv[0]). Note: for .app bundles, SecCodeCopyPath returns the bundle
+        // directory, so only use it when it points to a regular Mach-O file; otherwise use
+        // _NSGetExecutablePath + realpath to locate the actual Mach-O binary inside the bundle.
+        var verifiedExecPath: String?
+        if staticStatus == errSecSuccess, let sCode = staticCode {
+            var pathURL: CFURL?
+            if SecCodeCopyPath(sCode, SecCSFlags(), &pathURL) == errSecSuccess, let url = pathURL as URL? {
+                var st = stat()
+                if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                    verifiedExecPath = url.path
+                }
+            }
+        }
+        let execPath = verifiedExecPath ?? currentExecutablePath()
+        let binaryDigest = execPath.flatMap { sha256OfFile(atPath: $0) }
 
         var infoDict: CFDictionary?
         let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSRequirementInformation | kSecCSDynamicInformation)
@@ -801,6 +1049,8 @@ enum HostSecurityVerifier {
         var isHardened = false
         var isAdHoc = false
         var hasGetTaskAllow = false
+        var hasDangerousDYLD = false
+        var hasCertificates = false
         var teamID: String?
         var signingID: String?
 
@@ -818,12 +1068,42 @@ enum HostSecurityVerifier {
 
             teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
             signingID = dict[kSecCodeInfoIdentifier as String] as? String
+            if let certs = dict[kSecCodeInfoCertificates as String] as? [Any], !certs.isEmpty {
+                hasCertificates = true
+            }
 
             if let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] {
-                if let gta = entitlements["com.apple.security.get-task-allow"] as? Bool {
-                    hasGetTaskAllow = gta
-                } else if let gtaNum = entitlements["com.apple.security.get-task-allow"] as? NSNumber {
-                    hasGetTaskAllow = gtaNum.boolValue
+                hasGetTaskAllow = isEntitlementTruthy(entitlements["com.apple.security.get-task-allow"])
+                for key in dangerousDYLDEntitlementKeys {
+                    if isEntitlementTruthy(entitlements[key]) {
+                        hasDangerousDYLD = true
+                        break
+                    }
+                }
+            }
+        }
+
+        // Verify signing authority anchors to Apple (Developer ID / Apple signing chain)
+        // and optionally binds the leaf subject OU to expectedTeamID.
+        var authorityValid = false
+        if isValid && !isAdHoc && hasCertificates, staticStatus == errSecSuccess, let sCode = staticCode {
+            let reqString: String
+            if let expectedTeamID,
+               expectedTeamID.count == 10,
+               expectedTeamID.utf8.allSatisfy({ ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x30 && $0 <= 0x39) }) {
+                reqString = "anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamID)\""
+            } else {
+                reqString = "anchor apple generic"
+            }
+            var requirement: SecRequirement?
+            if SecRequirementCreateWithString(reqString as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+               let req = requirement {
+                var reqErr: Unmanaged<CFError>?
+                let reqStatus = SecStaticCodeCheckValidityWithErrors(sCode, strictFlags, req, &reqErr)
+                authorityValid = (reqStatus == errSecSuccess)
+                if !authorityValid && errorMsg == nil {
+                    errorMsg = (reqErr?.takeRetainedValue() as Error?)?.localizedDescription
+                        ?? "Signing authority requirement failed (OSStatus \(reqStatus))"
                 }
             }
         }
@@ -837,8 +1117,17 @@ enum HostSecurityVerifier {
             signingIdentifier: signingID,
             binarySHA256: binaryDigest,
             executablePath: execPath,
-            validationError: errorMsg
+            validationError: errorMsg,
+            hasDangerousDYLDEntitlements: hasDangerousDYLD,
+            signingAuthorityValid: authorityValid,
+            dyldEnvironmentInjected: dyldInjected
         )
+    }
+
+    private static func isEntitlementTruthy(_ raw: Any?) -> Bool {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        return false
     }
 
     // MARK: - 5. Apple MDM Supervision & Managed Device Attestation
@@ -846,7 +1135,8 @@ enum HostSecurityVerifier {
     static func checkMDMPosture(
         attestationCertPath: String? = nil,
         pinnedRootCertPath: String? = nil,
-        expectedHardwareIdentifier: String? = nil
+        expectedHardwareIdentifier: String? = nil,
+        strictProductionMode: Bool = false
     ) -> MDMPosture {
         let profiles = runTool("/usr/bin/profiles", arguments: ["status", "-type", "enrollment"])
         let out = profiles.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -861,12 +1151,13 @@ enum HostSecurityVerifier {
 
         if let certPath = attestationCertPath, !certPath.isEmpty {
             do {
-                let certData = try Data(contentsOf: URL(fileURLWithPath: certPath))
-                let rootData = try pinnedRootCertPath.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }
+                let certData = try readRegularFileSafely(atPath: certPath, maxBytes: 256 * 1024)
+                let rootData = try pinnedRootCertPath.map { try readRegularFileSafely(atPath: $0, maxBytes: 256 * 1024) }
                 let result = ManagedDeviceAttestationVerifier.verifyCertificateChain(
                     leafAndIntermediatesData: certData,
                     pinnedRootsData: rootData,
-                    expectedHardwareIdentifier: expectedHardwareIdentifier
+                    expectedHardwareIdentifier: expectedHardwareIdentifier,
+                    strictProductionMode: strictProductionMode
                 )
                 certValid = result.isValid
                 certCN = result.leafSubjectCommonName
@@ -905,42 +1196,154 @@ enum HostSecurityVerifier {
 
     // MARK: - Helpers
 
+    /// Resolves the kernel-reported executable path via `_NSGetExecutablePath` + `realpath`,
+    /// never trusting attacker-controllable `argv[0]`.
     private static func currentExecutablePath() -> String? {
-        if let path = Bundle.main.executablePath, !path.isEmpty {
-            return URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        var bufSize: UInt32 = UInt32(MAXPATHLEN)
+        var rawBuf = [CChar](repeating: 0, count: Int(bufSize))
+        let rc = _NSGetExecutablePath(&rawBuf, &bufSize)
+        if rc != 0 {
+            rawBuf = [CChar](repeating: 0, count: Int(bufSize))
+            guard _NSGetExecutablePath(&rawBuf, &bufSize) == 0 else {
+                return nil
+            }
         }
-        if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
-            return URL(fileURLWithPath: arg0).resolvingSymlinksInPath().path
+        var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if realpath(&rawBuf, &resolved) != nil {
+            let bytes = resolved.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            return String(decoding: bytes, as: UTF8.self)
         }
-        return nil
+        let bytes = rawBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
+    /// Computes SHA-256 of a regular file using `O_NOFOLLOW | O_CLOEXEC` and verifying `S_IFREG`
+    /// so an attacker cannot swap the target path with a symlink or special device.
     static func sha256OfFile(atPath path: String) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
-        defer { try? handle.close() }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+
         var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
-            let chunk = handle.readData(ofLength: 65_536)
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            buffer.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+            }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func runTool(_ path: String, arguments: [String]) -> (exitCode: Int32, output: String) {
+    /// Safely reads a bounded regular file with `O_NOFOLLOW | O_CLOEXEC` (rejects symlinks,
+    /// FIFOs, device nodes, and oversized files).
+    static func readRegularFileSafely(atPath path: String, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+        guard st.st_size >= 0 && Int64(st.st_size) <= Int64(maxBytes) else {
+            throw POSIXError(.EFBIG)
+        }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if n == 0 { break }
+            if data.count + n > maxBytes {
+                throw POSIXError(.EFBIG)
+            }
+            data.append(buffer, count: n)
+        }
+        return data
+    }
+
+    /// Runs an absolute-path macOS system binary with a scrubbed minimal environment
+    /// (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, zero `DYLD_*`/secrets) and a strict timeout guard
+    /// so hung subprocesses cannot stall admission or sidecar requests.
+    static func runTool(
+        _ path: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 5.0
+    ) -> (exitCode: Int32, output: String) {
+        guard path.hasPrefix("/") else {
+            return (-1, "Refusing non-absolute executable path")
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
+        process.environment = ProcessExecutor.minimalSystemEnvironment
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+
         do {
             try process.run()
-            process.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
         } catch {
             return (-1, error.localizedDescription)
         }
+
+        // Drain pipe concurrently to avoid 64KB buffer deadlock.
+        let outputBox = LockedDataBox()
+        let drained = DispatchSemaphore(value: 0)
+        let readHandle = pipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            outputBox.set(readHandle.readDataToEndOfFile())
+            drained.signal()
+        }
+
+        if finished.wait(timeout: .now() + max(0.2, timeoutSeconds)) == .timedOut {
+            process.terminate()
+            if finished.wait(timeout: .now() + 1.0) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + 1.0)
+            }
+            _ = drained.wait(timeout: .now() + 1.0)
+            return (-1, "Subprocess timed out after \(timeoutSeconds)s")
+        }
+
+        _ = drained.wait(timeout: .now() + 2.0)
+        return (process.terminationStatus, String(decoding: outputBox.get(), as: UTF8.self))
+    }
+}
+
+private final class LockedDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ newData: Data) {
+        lock.lock()
+        data = newData
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
     }
 }

@@ -268,11 +268,17 @@ struct VMProfile: Codable, Sendable, Equatable {
     ) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              trimmed.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
-            throw MacOSVMError.invalidProfile("VM name '\(name)' may only contain letters, digits, '.', '_', and '-'")
+              trimmed.count <= 64,
+              !trimmed.contains(".."),
+              trimmed.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil else {
+            throw MacOSVMError.invalidProfile("VM name '\(name)' must be 1-64 characters starting with alphanumeric, containing only letters, digits, '.', '_', '-', and no '..'")
         }
-        guard !baseImagePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw MacOSVMError.invalidProfile("baseImagePath must not be empty")
+        try Self.validateHostFilePath(baseImagePath, field: "baseImagePath")
+        if let auxPath = auxiliaryStorageTemplatePath, !auxPath.isEmpty {
+            try Self.validateHostFilePath(auxPath, field: "auxiliaryStorageTemplatePath")
+        }
+        if let modelPath = hardwareModelPath, !modelPath.isEmpty {
+            try Self.validateHostFilePath(modelPath, field: "hardwareModelPath")
         }
         guard guestMacOSMajorVersion >= MacOSVMConstants.minimumGuestMacOSMajorVersion else {
             throw MacOSVMError.unsupportedGuestOS(
@@ -281,6 +287,18 @@ struct VMProfile: Codable, Sendable, Equatable {
         }
         try quota.validate(hostPhysicalCPUs: hostPhysicalCPUs, hostMemoryBytes: hostMemoryBytes)
         try securityPolicy.validateForMultiTenant()
+    }
+
+    private static func validateHostFilePath(_ path: String, field: String) throws {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MacOSVMError.invalidProfile("\(field) must not be empty")
+        }
+        guard trimmed.hasPrefix("/"),
+              !trimmed.contains("\0"),
+              !URL(fileURLWithPath: trimmed).pathComponents.contains("..") else {
+            throw MacOSVMError.invalidProfile("\(field) must be a canonical absolute path without '..' traversal")
+        }
     }
 }
 

@@ -53,8 +53,12 @@ class ConfigService {
     }
 
     static func invokingUser(effectiveUserID: uid_t, environment: [String: String]) -> String? {
-        guard effectiveUserID == 0 else { return nil }
-        return environment["SUDO_USER"]
+        guard effectiveUserID == 0,
+              let sudoUser = environment["SUDO_USER"],
+              UserIsolationService.isValidUsername(sudoUser) else {
+            return nil
+        }
+        return sudoUser
     }
 
     static func applicationSupportDirectory(
@@ -70,20 +74,22 @@ class ConfigService {
     }
 
     private func restoreOwnershipIfNeeded() throws {
-        guard let invokingUser else { return }
+        guard let invokingUser, UserIsolationService.isValidUsername(invokingUser) else { return }
 
         let chown = Process()
         chown.executableURL = URL(fileURLWithPath: "/usr/sbin/chown")
         chown.arguments = ["-R", "\(invokingUser):staff", configDirectory.path]
+        chown.environment = ProcessExecutor.minimalSystemEnvironment
 
         let pipe = Pipe()
         chown.standardOutput = pipe
         chown.standardError = pipe
         try chown.run()
+        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
         chown.waitUntilExit()
 
         guard chown.terminationStatus == 0 else {
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let output = String(data: outputData, encoding: .utf8) ?? ""
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: output])
         }
     }
@@ -171,25 +177,30 @@ class RunnerDirectory {
 
     /// Remove a directory owned by the service user via sudo.
     static func removeDirectoryWithSudo(at path: String) throws {
-        // Guard against ever handing `rm -rf` a path outside Mac Runner storage.
-        guard path.contains("/.mac-runner") else {
+        // Guard against path traversal or ever handing `rm -rf` a path outside Mac Runner storage.
+        let url = URL(fileURLWithPath: path)
+        guard path.hasPrefix("/"),
+              !path.contains("\0"),
+              !url.pathComponents.contains(".."),
+              path.contains("/.mac-runner/") || path.hasSuffix("/.mac-runner") else {
             throw RunnerDirectoryError.refusedUnsafeRemoval(path)
         }
 
         let remove = Process()
         remove.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        remove.environment = ProcessExecutor.minimalSystemEnvironment
         let owner = (try? FileManager.default.attributesOfItem(atPath: path))?[.ownerAccountName] as? String
-        if let owner, owner != "root", owner != NSUserName() {
+        if let owner, owner != "root", owner != NSUserName(), UserIsolationService.isValidUsername(owner) {
             // Service-user workspaces are deleted by their owner through the
             // passwordless `sudo -u` shell entry; sudoers doesn't allow root rm.
             let escapedPath = path.replacingOccurrences(of: "'", with: "'\\''")
             remove.arguments = UserIsolationService.sudoShellArguments(
                 username: owner,
                 shell: "/bin/bash",
-                command: "rm -rf '\(escapedPath)'"
+                command: "/bin/rm -rf '\(escapedPath)'"
             )
         } else {
-            remove.arguments = ["-n", "rm", "-rf", path]
+            remove.arguments = ["-n", "/bin/rm", "-rf", path]
         }
         remove.standardOutput = FileHandle.nullDevice
         remove.standardError = FileHandle.nullDevice
@@ -203,10 +214,17 @@ class RunnerDirectory {
 
     /// Create a directory owned by the service user via sudo.
     static func createDirectoryWithSudo(at path: String, owner: String) throws {
+        guard UserIsolationService.isValidUsername(owner),
+              path.hasPrefix("/"),
+              !path.contains("\0"),
+              !URL(fileURLWithPath: path).pathComponents.contains("..") else {
+            throw RunnerDirectoryError.refusedUnsafeRemoval(path)
+        }
         // mkdir -p
         let mkdir = Process()
         mkdir.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        mkdir.arguments = ["-n", "mkdir", "-p", path]
+        mkdir.arguments = ["-n", "/bin/mkdir", "-p", path]
+        mkdir.environment = ProcessExecutor.minimalSystemEnvironment
         mkdir.standardOutput = FileHandle.nullDevice
         mkdir.standardError = FileHandle.nullDevice
         try mkdir.run()
@@ -215,7 +233,8 @@ class RunnerDirectory {
         // chown -R
         let chown = Process()
         chown.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        chown.arguments = ["-n", "chown", "-R", "\(owner):staff", path]
+        chown.arguments = ["-n", "/usr/sbin/chown", "-R", "\(owner):staff", path]
+        chown.environment = ProcessExecutor.minimalSystemEnvironment
         chown.standardOutput = FileHandle.nullDevice
         chown.standardError = FileHandle.nullDevice
         try chown.run()

@@ -164,8 +164,10 @@ final class SidecarServerTests: XCTestCase {
             XCTAssertTrue(err.text.contains("SIDECAR_TOKEN"))
         }
 
+        let validToken = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+
         // Passing token via CLI flag is explicitly rejected
-        switch SidecarCommand.parse(["--token", "leak"], environment: ["SIDECAR_TOKEN": "ok"]) {
+        switch SidecarCommand.parse(["--token", "leak"], environment: ["SIDECAR_TOKEN": validToken]) {
         case .success:
             XCTFail("Expected --token flag to be rejected")
         case .failure(let err):
@@ -173,7 +175,7 @@ final class SidecarServerTests: XCTestCase {
         }
 
         // Non-loopback host is explicitly rejected
-        switch SidecarCommand.parse(["--host", "0.0.0.0"], environment: ["SIDECAR_TOKEN": "ok"]) {
+        switch SidecarCommand.parse(["--host", "0.0.0.0"], environment: ["SIDECAR_TOKEN": validToken]) {
         case .success:
             XCTFail("Expected non-loopback host to be rejected")
         case .failure(let err):
@@ -184,7 +186,7 @@ final class SidecarServerTests: XCTestCase {
         let parsed = SidecarCommand.parse(
             ["--port", "18443", "--mode", "dedicated", "--host", "127.0.0.1"],
             environment: [
-                "SIDECAR_TOKEN": "my-secret",
+                "SIDECAR_TOKEN": validToken,
                 "SIDECAR_PORT": "9999",
                 "SIDECAR_EXIT_ON_STDIN_EOF": "1",
                 "SIDECAR_PARENT_PID": "4242"
@@ -195,7 +197,7 @@ final class SidecarServerTests: XCTestCase {
             return
         }
         XCTAssertEqual(cmd.port, 18443)
-        XCTAssertEqual(cmd.token, "my-secret")
+        XCTAssertEqual(cmd.token, validToken)
         XCTAssertTrue(cmd.exitOnStdinEOF)
         XCTAssertEqual(cmd.parentPID, 4242)
         XCTAssertEqual(cmd.operatingMode, .dedicated)
@@ -204,7 +206,7 @@ final class SidecarServerTests: XCTestCase {
     // MARK: - Loopback Binding & Authentication Tests
 
     func testLoopbackBindingAndUnauthorizedRequestsReturn401() async throws {
-        let token = "token-auth-test-777"
+        let token = "token-auth-test-777-888-999-aabbccdd"
         let server = makeTestServer(token: token)
         let ready = try await server.start()
         defer { Task { await server.stop() } }
@@ -252,7 +254,7 @@ final class SidecarServerTests: XCTestCase {
     // MARK: - Endpoint Tests
 
     func testHealthStatusAttestPauseResumeEndpoints() async throws {
-        let token = "endpoint-test-token-12345"
+        let token = "endpoint-test-token-12345-67890-abcdef"
         var settings = AppSettings.default
         settings.pauseOnBattery = true
         settings.batteryPauseThreshold = 25
@@ -356,7 +358,7 @@ final class SidecarServerTests: XCTestCase {
     }
 
     func testShutdownEndpointStopsServerCleanly() async throws {
-        let token = "shutdown-test-token"
+        let token = "shutdown-test-token-1234567890-abcdef"
         let server = makeTestServer(token: token)
         let ready = try await server.start()
 
@@ -387,7 +389,7 @@ final class SidecarServerTests: XCTestCase {
         }
 
         let server = makeTestServer(
-            token: "stdin-eof-token",
+            token: "stdin-eof-token-1234567890-abcdef",
             exitOnStdinEOF: true,
             stdinFD: readFD
         )
@@ -408,7 +410,7 @@ final class SidecarServerTests: XCTestCase {
     func testParentPIDWatchdogStopsServerWhenParentExits() async throws {
         let parentAlive = AtomicFlag(true)
         let server = makeTestServer(
-            token: "parent-pid-token",
+            token: "parent-pid-token-1234567890-abcdef",
             parentPID: 999_991,
             parentAliveChecker: { _ in parentAlive.get() }
         )
