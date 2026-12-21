@@ -74,6 +74,9 @@ enum LeaseRejectionReason: String, Codable, Sendable, Equatable, CaseIterable {
     case invalidSecurityPolicy = "invalid-security-policy"
     case invalidQuota = "invalid-quota"
     case vmProvisioningFailed = "vm-provisioning-failed"
+    case securityTierNotMet = "security-tier-not-met"
+    case antiTamperDebuggerDetected = "anti-tamper-debugger-detected"
+    case egressTunnelRequired = "egress-tunnel-required"
 }
 
 /// Result of evaluating whether a new lease may be admitted.
@@ -161,9 +164,68 @@ struct LeaseReceiptPayload: Codable, Sendable, Equatable {
     var terminationReason: String?
     var rejectionReasons: [LeaseRejectionReason]
     var keyBacking: AttestationKeyBacking
+    var securityTier: SecurityTier
+    /// Stamped `true` ONLY when local dev override bypassed Tier 2 admission gates.
+    var devOverride: Bool
     var issuedAt: Date
 
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
+
+    init(
+        schemaVersion: Int = LeaseReceiptPayload.currentSchemaVersion,
+        nodeId: String,
+        leaseId: UUID,
+        tenantId: String,
+        workloadType: String,
+        vmId: UUID?,
+        status: ComputeLeaseStatus,
+        admittedAt: Date,
+        expiresAt: Date,
+        completedAt: Date? = nil,
+        terminationReason: String? = nil,
+        rejectionReasons: [LeaseRejectionReason] = [],
+        keyBacking: AttestationKeyBacking,
+        securityTier: SecurityTier = .tier1Standard,
+        devOverride: Bool = false,
+        issuedAt: Date
+    ) {
+        self.schemaVersion = schemaVersion
+        self.nodeId = nodeId
+        self.leaseId = leaseId
+        self.tenantId = tenantId
+        self.workloadType = workloadType
+        self.vmId = vmId
+        self.status = status
+        self.admittedAt = admittedAt
+        self.expiresAt = expiresAt
+        self.completedAt = completedAt
+        self.terminationReason = terminationReason
+        self.rejectionReasons = rejectionReasons
+        self.keyBacking = keyBacking
+        self.securityTier = securityTier
+        self.devOverride = devOverride
+        self.issuedAt = issuedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        nodeId = try c.decode(String.self, forKey: .nodeId)
+        leaseId = try c.decode(UUID.self, forKey: .leaseId)
+        tenantId = try c.decode(String.self, forKey: .tenantId)
+        workloadType = try c.decode(String.self, forKey: .workloadType)
+        vmId = try c.decodeIfPresent(UUID.self, forKey: .vmId)
+        status = try c.decode(ComputeLeaseStatus.self, forKey: .status)
+        admittedAt = try c.decode(Date.self, forKey: .admittedAt)
+        expiresAt = try c.decode(Date.self, forKey: .expiresAt)
+        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+        terminationReason = try c.decodeIfPresent(String.self, forKey: .terminationReason)
+        rejectionReasons = try c.decodeIfPresent([LeaseRejectionReason].self, forKey: .rejectionReasons) ?? []
+        keyBacking = try c.decode(AttestationKeyBacking.self, forKey: .keyBacking)
+        securityTier = try c.decodeIfPresent(SecurityTier.self, forKey: .securityTier) ?? .tier1Standard
+        devOverride = try c.decodeIfPresent(Bool.self, forKey: .devOverride) ?? false
+        issuedAt = try c.decode(Date.self, forKey: .issuedAt)
+    }
 
     func canonicalJSONData() throws -> Data {
         let encoder = JSONEncoder()
@@ -217,12 +279,14 @@ struct ComputeNodeStatus: Codable, Sendable, Equatable {
 }
 
 /// Manages compute leases on top of `MacOSVMManager`, enforcing `mac-runner` host
-/// protections (pause/resume, low battery, quiet hours, disk pressure, resource alerts)
-/// and emitting signed `LeaseReceipt`s.
+/// protections (pause/resume, low battery, quiet hours, disk pressure, resource alerts),
+/// Tier 2 Confidential admission gates + runtime anti-tamper guards, and emitting signed `LeaseReceipt`s.
 actor LeaseManager {
     private let vmManager: MacOSVMManager
     private let attestationService: HardwareAttestationService
     private let diskCleanupHandler: (@Sendable () async -> Void)?
+    private let antiTamper: any AntiTamperChecking
+    private let postureProvider: (@Sendable () -> HostSecurityPosture)?
 
     private var leases: [UUID: ComputeLease] = [:]
     private var inFlightLeaseIDs: Set<UUID> = []
@@ -230,19 +294,39 @@ actor LeaseManager {
     private var pendingCleanupVMIDs: [UUID: UUID] = [:]
     private var lastProtectionSnapshot: HostProtectionSnapshot
     private var operatingMode: NodeOperatingMode
+    private var securityTier: SecurityTier
+    private var expectedTeamID: String?
+    private var requireEgressTunnelForTier2: Bool
+    private var allowUnverifiedLocalDev: Bool
 
     init(
         vmManager: MacOSVMManager,
         attestationService: HardwareAttestationService = HardwareAttestationService(),
         operatingMode: NodeOperatingMode = .dedicated,
+        securityTier: SecurityTier = .tier1Standard,
+        expectedTeamID: String? = nil,
+        requireEgressTunnelForTier2: Bool = false,
+        allowUnverifiedLocalDev: Bool = false,
+        antiTamper: any AntiTamperChecking = AntiTamperGuard(),
+        postureProvider: (@Sendable () -> HostSecurityPosture)? = nil,
         initialProtection: HostProtectionSnapshot = HostProtectionSnapshot(),
         diskCleanupHandler: (@Sendable () async -> Void)? = nil
     ) {
         self.vmManager = vmManager
         self.attestationService = attestationService
         self.operatingMode = operatingMode
+        self.securityTier = securityTier
+        self.expectedTeamID = expectedTeamID
+        self.requireEgressTunnelForTier2 = requireEgressTunnelForTier2
+        self.allowUnverifiedLocalDev = allowUnverifiedLocalDev
+        self.antiTamper = antiTamper
+        self.postureProvider = postureProvider
         self.lastProtectionSnapshot = initialProtection
         self.diskCleanupHandler = diskCleanupHandler
+
+        if securityTier >= .tier2Confidential && !allowUnverifiedLocalDev {
+            _ = antiTamper.enableDenyAttach(forceInTests: false)
+        }
     }
 
     // MARK: - Host Protection & Admission
@@ -259,8 +343,8 @@ actor LeaseManager {
         lastProtectionSnapshot.isManuallyPaused = paused
     }
 
-    /// Evaluates whether a lease request can be admitted under the current host protection state
-    /// and Apple Silicon 2-VM slot ceiling.
+    /// Evaluates whether a lease request can be admitted under the current host protection state,
+    /// Apple Silicon 2-VM slot ceiling, and configured `SecurityTier` (fail-closed for Tier 2+).
     func evaluateAdmission(
         for request: ComputeLeaseRequest,
         protection: HostProtectionSnapshot? = nil
@@ -273,10 +357,43 @@ actor LeaseManager {
             reasons.append(.noAvailableVMSlots)
         }
 
-        do {
-            try request.vmProfile.securityPolicy.validateForMultiTenant()
-        } catch {
-            reasons.append(.invalidSecurityPolicy)
+        if securityTier >= .tier2Confidential {
+            if antiTamper.isDebuggerAttached() && !allowUnverifiedLocalDev {
+                reasons.append(.antiTamperDebuggerDetected)
+            }
+
+            if requireEgressTunnelForTier2 && request.vmProfile.securityPolicy.networkPolicy.mode != .egressTunnel {
+                reasons.append(.egressTunnelRequired)
+            }
+
+            do {
+                try request.vmProfile.securityPolicy.validateForTier2Confidential(
+                    requireEgressTunnel: requireEgressTunnelForTier2
+                )
+            } catch {
+                if !reasons.contains(.egressTunnelRequired) {
+                    reasons.append(.invalidSecurityPolicy)
+                }
+            }
+
+            if !allowUnverifiedLocalDev {
+                let posture = postureProvider?() ?? HostSecurityVerifier.collectPosture(
+                    attestationService: attestationService,
+                    antiTamper: antiTamper,
+                    enforceDenyAttach: false,
+                    vmLockdownCompliant: request.vmProfile.securityPolicy.isTier2LockdownCompliant,
+                    expectedTeamID: expectedTeamID
+                )
+                if !posture.satisfies(securityTier, expectedTeamID: expectedTeamID) {
+                    reasons.append(.securityTierNotMet)
+                }
+            }
+        } else {
+            do {
+                try request.vmProfile.securityPolicy.validateForMultiTenant()
+            } catch {
+                reasons.append(.invalidSecurityPolicy)
+            }
         }
 
         do {
@@ -286,6 +403,35 @@ actor LeaseManager {
         }
 
         return reasons.isEmpty ? .admitted : .rejected(reasons: reasons)
+    }
+
+    /// Periodic anti-tamper health check for active Tier 2 leases.
+    /// If `P_TRACED` debugger attachment is detected on an active Tier 2 lease, immediately
+    /// force-terminates all active VMs, securely zeroizes ephemeral storage, and emits signed receipts.
+    @discardableResult
+    func verifyActiveLeasesIntegrity(at timestamp: Date = Date()) async throws -> [LeaseReceipt] {
+        guard securityTier >= .tier2Confidential, !allowUnverifiedLocalDev else {
+            return []
+        }
+        guard antiTamper.isDebuggerAttached() else {
+            return []
+        }
+
+        let liveIDs = leases.values
+            .filter { $0.status == .active || $0.status == .draining }
+            .map(\.leaseID)
+
+        var receipts: [LeaseReceipt] = []
+        for id in liveIDs {
+            let (_, receipt) = try await terminateLease(
+                leaseID: id,
+                reason: LeaseRejectionReason.antiTamperDebuggerDetected.rawValue,
+                completedNormally: false,
+                at: timestamp
+            )
+            receipts.append(receipt)
+        }
+        return receipts
     }
 
     /// Requests a new isolated macOS VM lease. Returns a signed `LeaseReceipt` whether
@@ -572,6 +718,8 @@ actor LeaseManager {
             terminationReason: lease.terminationReason,
             rejectionReasons: lease.rejectionReasons,
             keyBacking: backing,
+            securityTier: securityTier,
+            devOverride: securityTier >= .tier2Confidential && allowUnverifiedLocalDev,
             issuedAt: issuedAt
         )
 
@@ -657,10 +805,16 @@ final class ComputeNode: Sendable {
         let benchmark = includeBenchmark
             ? HardwareProbeService.runBenchmark(skipMetal: skipMetalBenchmark)
             : nil
+        let posture = HostSecurityVerifier.collectPosture(
+            attestationService: attestationService,
+            enforceDenyAttach: false,
+            vmLockdownCompliant: true
+        )
         let attestation = try attestationService.attest(
             capabilities: capabilities,
             benchmark: benchmark,
-            challengeNonce: challengeNonce
+            challengeNonce: challengeNonce,
+            hostSecurityPosture: posture
         )
         return ProbeReport(
             schemaVersion: ProbeReport.currentSchemaVersion,

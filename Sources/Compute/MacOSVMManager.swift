@@ -358,7 +358,10 @@ actor MacOSVMManager {
         }
 
         if instance.profile.securityPolicy.wipeEphemeralDiskOnTeardown {
-            try cloneManager.wipeEphemeralWorkspace(for: instance.id)
+            try cloneManager.wipeEphemeralWorkspace(
+                for: instance.id,
+                secureWipe: instance.profile.securityPolicy.secureWipeOnTeardown
+            )
         }
 
         instances.removeValue(forKey: instance.id)

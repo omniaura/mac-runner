@@ -118,8 +118,12 @@ enum CLIHandler {
             await handleVM(args: Array(args.dropFirst()))
         case "attest":
             await handleAttest(args: Array(args.dropFirst()))
+        case "security-check":
+            await handleSecurityCheck(args: Array(args.dropFirst()))
         case "probe":
             await handleProbe(args: Array(args.dropFirst()))
+        case "sidecar":
+            await handleSidecar(args: Array(args.dropFirst()))
         default:
             print("Unknown command: \(command)")
             printUsage()
@@ -154,8 +158,10 @@ enum CLIHandler {
           schedule          Show or set quiet hours (daily pause window)
           battery           Show or set pausing on low battery
           vm <subcommand>   Manage isolated ephemeral macOS VMs (list|create|start|stop|destroy|status)
-          attest            Generate a signed Apple Silicon hardware attestation (--challenge, --json)
+          attest            Generate a signed Apple Silicon hardware attestation (--challenge, --tier, --json)
+          security-check    Audit host SIP/SSV/Boot/Hardened-Runtime/MDM Tier 2 readiness (--tier, --json)
           probe             Inspect Apple Silicon capabilities & run micro-benchmarks (--json)
+          sidecar           Run loopback-only (127.0.0.1) authenticated JSON daemon for Ditto Desktop
           uninstall         Remove all runners and every file Mac Runner created
           help              Show this help message
           version           Show version
@@ -1248,10 +1254,18 @@ enum CLIHandler {
             )
             let benchmark = command.includeBenchmark ? HardwareProbeService.runBenchmark() : nil
             let attestationService = HardwareAttestationService()
+            let posture = HostSecurityVerifier.collectPosture(
+                attestationService: attestationService,
+                enforceDenyAttach: false,
+                vmLockdownCompliant: true,
+                expectedTeamID: command.expectedTeamID
+            )
             let report = try attestationService.attest(
                 capabilities: capabilities,
                 benchmark: benchmark,
-                challengeNonce: command.challengeNonce
+                challengeNonce: command.challengeNonce,
+                hostSecurityPosture: posture,
+                securityTier: command.targetTier
             )
 
             if command.json {
@@ -1264,6 +1278,14 @@ enum CLIHandler {
                 print("Apple Silicon Hardware Attestation")
                 print("  Node ID: \(report.payload.nodeId)")
                 print("  Key backing: \(report.payload.keyBacking.rawValue)")
+                print("  Security tier: \(report.payload.securityTier.displayName)")
+                print("  Tier 2 eligible: \(report.payload.tier2Eligible ? "yes" : "no")")
+                if !report.payload.blockingReasons.isEmpty {
+                    print("  Blocking reasons: \(report.payload.blockingReasons.joined(separator: ", "))")
+                }
+                if let sha = report.payload.runnerBinarySHA256 {
+                    print("  Binary SHA-256: \(sha)")
+                }
                 print("  Hardware fingerprint: \(report.payload.hardwareFingerprint)")
                 if let nonce = report.payload.challengeNonce {
                     print("  Challenge nonce: \(nonce)")
@@ -1273,6 +1295,73 @@ enum CLIHandler {
             }
         } catch {
             print("Error: \(error.localizedDescription)")
+            exitCode = 1
+        }
+    }
+
+    @MainActor
+    private static func handleSecurityCheck(args: [String]) async {
+        let command: SecurityCheckCommand
+        switch SecurityCheckCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            print("Error: \(error.text)")
+            print(SecurityCheckCommand.usage)
+            exitCode = 1
+            return
+        }
+
+        let attestationService = HardwareAttestationService()
+        let posture = HostSecurityVerifier.collectPosture(
+            attestationService: attestationService,
+            enforceDenyAttach: false,
+            vmLockdownCompliant: true,
+            expectedTeamID: command.expectedTeamID,
+            mdmAttestationCertPath: command.mdmCertPath,
+            mdmPinnedRootCertPath: command.mdmRootCertPath
+        )
+        let reasons = posture.blockingReasons(
+            for: command.targetTier,
+            expectedTeamID: command.expectedTeamID
+        )
+        let satisfied = reasons.isEmpty
+        let report = SecurityCheckReport(
+            schemaVersion: SecurityCheckReport.currentSchemaVersion,
+            requestedTier: command.targetTier,
+            satisfied: satisfied,
+            highestEligibleTier: posture.highestEligibleTier,
+            blockingReasons: reasons,
+            posture: posture
+        )
+
+        if command.json {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(report) {
+                print(String(decoding: data, as: UTF8.self))
+            }
+        } else {
+            let verdict = satisfied ? "PASS" : "BLOCKED"
+            print("mac-runner Host Security Check [\(command.targetTier.displayName)]: \(verdict)")
+            print("  Highest eligible tier: \(posture.highestEligibleTier.displayName)")
+            print("  SIP: \(posture.sip.isStrictlyEnabled ? "strictly enabled" : "NOT strictly enabled") (raw=\(posture.sip.rawConfig.map { String(format: "0x%X", $0) } ?? "n/a"), source=\(posture.sip.source))")
+            print("  SSV: \(posture.ssv.isSealed ? "sealed" : "NOT sealed") (auth-root=\(posture.ssv.authenticatedRootEnabled), root-snapshot=\(posture.ssv.rootMountedFromSealedSnapshot))")
+            print("  Boot Security: \(posture.bootSecurity.rawValue) (source=\(posture.bootSecuritySource))")
+            print("  Code Signature: valid=\(posture.codeSignature.isValid), hardenedRuntime=\(posture.codeSignature.isHardenedRuntime), get-task-allow=\(posture.codeSignature.hasGetTaskAllow), teamID=\(posture.codeSignature.teamIdentifier ?? "none")")
+            print("  Anti-Tamper (P_TRACED): \(posture.debuggerAttached ? "DEBUGGER ATTACHED" : "clean")")
+            print("  Secure Enclave: available=\(posture.secureEnclaveAvailable), keyBacked=\(posture.secureEnclaveKeyBacked)")
+            print("  MDM / ADE: enrolled=\(posture.mdm.isEnrolled), adeSupervised=\(posture.mdm.isADESupervised), certChainValid=\(posture.mdm.attestationCertificateChainValid)")
+            if !reasons.isEmpty {
+                print("  Blocking reasons:")
+                for reason in reasons {
+                    print("    - \(reason)")
+                }
+            }
+        }
+
+        if !satisfied {
             exitCode = 1
         }
     }
@@ -1390,6 +1479,75 @@ enum CLIHandler {
                     exitCode = 1
                 }
             }
+        }
+    }
+
+    @MainActor
+    private static func handleSidecar(args: [String]) async {
+        if args.contains("--help") || args.contains("-h") {
+            print(SidecarCommand.usage)
+            return
+        }
+
+        let command: SidecarCommand
+        switch SidecarCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            writeStderr("Error: \(error.text)\n\(SidecarCommand.usage)\n")
+            exitCode = 1
+            return
+        }
+
+        let config = SidecarConfiguration(
+            port: command.port,
+            token: command.token,
+            exitOnStdinEOF: command.exitOnStdinEOF,
+            parentPID: command.parentPID,
+            operatingMode: command.operatingMode,
+            version: version,
+            expectedTeamID: command.expectedTeamID
+        )
+        let server = SidecarServer(configuration: config)
+
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        sigIntSource.setEventHandler {
+            Task { await server.stop() }
+        }
+        sigTermSource.setEventHandler {
+            Task { await server.stop() }
+        }
+        sigIntSource.resume()
+        sigTermSource.resume()
+        defer {
+            sigIntSource.cancel()
+            sigTermSource.cancel()
+            signal(SIGINT, SIG_DFL)
+            signal(SIGTERM, SIG_DFL)
+        }
+
+        do {
+            let ready = try await server.start()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(ready)
+            if let line = String(data: data, encoding: .utf8) {
+                print(line)
+                fflush(stdout)
+            }
+            await server.waitUntilStopped()
+        } catch {
+            writeStderr("Error: \(error.localizedDescription)\n")
+            exitCode = 1
+        }
+    }
+
+    private static func writeStderr(_ message: String) {
+        if let data = message.data(using: .utf8) {
+            FileHandle.standardError.write(data)
         }
     }
 }

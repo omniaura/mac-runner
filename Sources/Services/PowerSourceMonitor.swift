@@ -13,6 +13,11 @@ final class PowerSourceMonitor {
 
     /// Current battery state, or nil when the Mac has no internal battery.
     func currentState() -> PowerState? {
+        Self.readCurrentState()
+    }
+
+    /// Thread-safe snapshot of the internal battery state via IOKit.
+    nonisolated static func readCurrentState() -> PowerState? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
             return nil
@@ -21,7 +26,7 @@ final class PowerSourceMonitor {
         let descriptions = sources.compactMap {
             IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any]
         }
-        return Self.state(from: descriptions)
+        return state(from: descriptions)
     }
 
     /// Picks the internal battery out of IOKit power source descriptions.

@@ -216,9 +216,12 @@ struct AttestCommand: Equatable {
     var json: Bool = false
     var includeBenchmark: Bool = false
     var operatingMode: NodeOperatingMode = .dedicated
+    var targetTier: SecurityTier?
+    var expectedTeamID: String?
 
     static let usage = """
-    Usage: mac-runner attest [--challenge <nonce>] [--with-benchmark] [--mode dedicated|idle-only] [--json]
+    Usage: mac-runner attest [--challenge <nonce>] [--with-benchmark] [--mode dedicated|idle-only]
+                             [--tier 1|2|2-mdm] [--expected-team-id <team-id>] [--json]
     """
 
     static func parse(_ args: [String]) -> Result<AttestCommand, CLIParseError> {
@@ -242,12 +245,81 @@ struct AttestCommand: Equatable {
                 }
                 cmd.operatingMode = mode
                 i += 2
+            case "--tier":
+                guard i + 1 < args.count, let tier = SecurityTier(cliValue: args[i + 1]) else {
+                    return .failure(.message("--tier must be one of: 1, 2, 2-mdm (or tier1, tier2, tier2-mdm)"))
+                }
+                cmd.targetTier = tier
+                i += 2
+            case "--expected-team-id":
+                guard i + 1 < args.count else { return .failure(.message("--expected-team-id requires a Team ID")) }
+                cmd.expectedTeamID = args[i + 1]
+                i += 2
             default:
                 return .failure(.message("Unknown option '\(args[i])'"))
             }
         }
         return .success(cmd)
     }
+}
+
+/// Parsed `mac-runner security-check` arguments.
+struct SecurityCheckCommand: Equatable {
+    var targetTier: SecurityTier = .tier2Confidential
+    var expectedTeamID: String?
+    var mdmCertPath: String?
+    var mdmRootCertPath: String?
+    var json: Bool = false
+
+    static let usage = """
+    Usage: mac-runner security-check [--tier 1|2|2-mdm] [--expected-team-id <team-id>]
+                                     [--mdm-cert <path>] [--mdm-root <path>] [--json]
+    """
+
+    static func parse(_ args: [String]) -> Result<SecurityCheckCommand, CLIParseError> {
+        var cmd = SecurityCheckCommand()
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--tier":
+                guard i + 1 < args.count, let tier = SecurityTier(cliValue: args[i + 1]) else {
+                    return .failure(.message("--tier must be one of: 1, 2, 2-mdm (or tier1, tier2, tier2-mdm)"))
+                }
+                cmd.targetTier = tier
+                i += 2
+            case "--expected-team-id":
+                guard i + 1 < args.count else { return .failure(.message("--expected-team-id requires a Team ID")) }
+                cmd.expectedTeamID = args[i + 1]
+                i += 2
+            case "--mdm-cert":
+                guard i + 1 < args.count else { return .failure(.message("--mdm-cert requires a file path")) }
+                cmd.mdmCertPath = args[i + 1]
+                i += 2
+            case "--mdm-root":
+                guard i + 1 < args.count else { return .failure(.message("--mdm-root requires a file path")) }
+                cmd.mdmRootCertPath = args[i + 1]
+                i += 2
+            case "--json":
+                cmd.json = true
+                i += 1
+            default:
+                return .failure(.message("Unknown option '\(args[i])'"))
+            }
+        }
+        return .success(cmd)
+    }
+}
+
+/// JSON report emitted by `mac-runner security-check --json`.
+struct SecurityCheckReport: Codable, Sendable, Equatable {
+    var schemaVersion: Int
+    var requestedTier: SecurityTier
+    var satisfied: Bool
+    var highestEligibleTier: SecurityTier
+    var blockingReasons: [String]
+    var posture: HostSecurityPosture
+
+    static let currentSchemaVersion = 1
 }
 
 /// Parsed `mac-runner probe` arguments.
@@ -286,6 +358,101 @@ struct ProbeCommand: Equatable {
                 return .failure(.message("Unknown option '\(args[i])'"))
             }
         }
+        return .success(cmd)
+    }
+}
+
+/// Parsed `mac-runner sidecar` arguments + environment configuration.
+struct SidecarCommand: Equatable {
+    var port: UInt16 = 0
+    var token: String = ""
+    var exitOnStdinEOF: Bool = false
+    var parentPID: pid_t?
+    var operatingMode: NodeOperatingMode = .idleOnly
+    var expectedTeamID: String?
+
+    static let usage = """
+    Usage: SIDECAR_TOKEN=<secret> mac-runner sidecar [--port <0-65535>] [--mode dedicated|idle-only]
+                                                     [--expected-team-id <team-id>]
+
+    Environment:
+      SIDECAR_TOKEN              (required) Shared bearer token — env var ONLY, never CLI flags
+      SIDECAR_PORT               Optional loopback port on 127.0.0.1 (default: 0 for ephemeral)
+      SIDECAR_EXIT_ON_STDIN_EOF  Set to 1 to exit cleanly when stdin closes (orphan protection)
+      SIDECAR_PARENT_PID         Optional parent PID to monitor for clean shutdown on parent exit
+    """
+
+    static func parse(
+        _ args: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Result<SidecarCommand, CLIParseError> {
+        var cmd = SidecarCommand()
+
+        // Parse environment defaults first (CLI --port can override SIDECAR_PORT).
+        if let rawPort = environment["SIDECAR_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPort.isEmpty {
+            guard let parsed = UInt16(rawPort) else {
+                return .failure(.message("SIDECAR_PORT must be an integer between 0 and 65535"))
+            }
+            cmd.port = parsed
+        }
+
+        if let rawEOF = environment["SIDECAR_EXIT_ON_STDIN_EOF"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           rawEOF == "1" || rawEOF == "true" || rawEOF == "yes" {
+            cmd.exitOnStdinEOF = true
+        }
+
+        if let rawParent = environment["SIDECAR_PARENT_PID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawParent.isEmpty {
+            guard let parsed = Int32(rawParent), parsed > 1 else {
+                return .failure(.message("SIDECAR_PARENT_PID must be a valid process ID > 1"))
+            }
+            cmd.parentPID = parsed
+        }
+
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--token", "--auth-token", "--secret":
+                return .failure(.message("SIDECAR_TOKEN must be passed via environment variable only, never as a CLI flag"))
+            case "--host", "--bind":
+                guard i + 1 < args.count else {
+                    return .failure(.message("\(args[i]) requires a value (only 127.0.0.1 is permitted)"))
+                }
+                let host = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard host == SidecarConfiguration.loopbackHost else {
+                    return .failure(.message("Sidecar binds strictly to 127.0.0.1 (loopback-only); refusing '\(host)'"))
+                }
+                i += 2
+            case "--port":
+                guard i + 1 < args.count, let parsed = UInt16(args[i + 1]) else {
+                    return .failure(.message("--port requires an integer between 0 and 65535"))
+                }
+                cmd.port = parsed
+                i += 2
+            case "--mode":
+                guard i + 1 < args.count, let mode = NodeOperatingMode(rawValue: args[i + 1].lowercased()) else {
+                    return .failure(.message("--mode must be 'dedicated' or 'idle-only'"))
+                }
+                cmd.operatingMode = mode
+                i += 2
+            case "--expected-team-id":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--expected-team-id requires a Team ID"))
+                }
+                cmd.expectedTeamID = args[i + 1]
+                i += 2
+            default:
+                return .failure(.message("Unknown option '\(args[i])'"))
+            }
+        }
+
+        guard let token = environment["SIDECAR_TOKEN"],
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(.message("SIDECAR_TOKEN environment variable is required and must be non-empty"))
+        }
+        cmd.token = token
+
         return .success(cmd)
     }
 }

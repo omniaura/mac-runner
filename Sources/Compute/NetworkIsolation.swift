@@ -162,6 +162,10 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
     var blockLinkLocal: Bool
     /// Block mDNS / Bonjour discovery (224.0.0.251, ff02::fb, UDP/5353).
     var blockMDNS: Bool
+    /// Block RFC6598 CGNAT shared address space (100.64.0.0/10 — Tailscale/ISP carrier NAT).
+    var blockCGNAT: Bool
+    /// Block IPv4/IPv6 multicast ranges (224.0.0.0/4, ff00::/8).
+    var blockMulticast: Bool
     /// Optional bridge/vmnet interface name on the host (defaults to `bridge100`).
     var guestBridgeInterface: String
     /// Pluggable egress tunnel configuration (required when `mode == .egressTunnel`).
@@ -174,6 +178,8 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         blockRFC1918: true,
         blockLinkLocal: true,
         blockMDNS: true,
+        blockCGNAT: true,
+        blockMulticast: true,
         guestBridgeInterface: defaultGuestBridge,
         egressTunnel: nil
     )
@@ -183,6 +189,8 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         blockRFC1918: true,
         blockLinkLocal: true,
         blockMDNS: true,
+        blockCGNAT: true,
+        blockMulticast: true,
         guestBridgeInterface: defaultGuestBridge,
         egressTunnel: nil
     )
@@ -192,6 +200,8 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         blockRFC1918: Bool = true,
         blockLinkLocal: Bool = true,
         blockMDNS: Bool = true,
+        blockCGNAT: Bool = true,
+        blockMulticast: Bool = true,
         guestBridgeInterface: String = VMNetworkPolicy.defaultGuestBridge,
         egressTunnel: EgressTunnelConfig? = nil
     ) {
@@ -199,8 +209,22 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         self.blockRFC1918 = blockRFC1918
         self.blockLinkLocal = blockLinkLocal
         self.blockMDNS = blockMDNS
+        self.blockCGNAT = blockCGNAT
+        self.blockMulticast = blockMulticast
         self.guestBridgeInterface = guestBridgeInterface
         self.egressTunnel = egressTunnel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(VMNetworkMode.self, forKey: .mode) ?? .isolated
+        blockRFC1918 = try c.decodeIfPresent(Bool.self, forKey: .blockRFC1918) ?? true
+        blockLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .blockLinkLocal) ?? true
+        blockMDNS = try c.decodeIfPresent(Bool.self, forKey: .blockMDNS) ?? true
+        blockCGNAT = try c.decodeIfPresent(Bool.self, forKey: .blockCGNAT) ?? true
+        blockMulticast = try c.decodeIfPresent(Bool.self, forKey: .blockMulticast) ?? true
+        guestBridgeInterface = try c.decodeIfPresent(String.self, forKey: .guestBridgeInterface) ?? Self.defaultGuestBridge
+        egressTunnel = try c.decodeIfPresent(EgressTunnelConfig.self, forKey: .egressTunnel)
     }
 
     func validate() throws {
@@ -208,9 +232,9 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
             throw MacOSVMError.networkIsolationFailed("Invalid guest bridge interface '\(guestBridgeInterface)'")
         }
         if mode == .isolated || mode == .egressTunnel {
-            guard blockRFC1918 && blockLinkLocal && blockMDNS else {
+            guard blockRFC1918 && blockLinkLocal && blockMDNS && blockCGNAT && blockMulticast else {
                 throw MacOSVMError.securityPolicyViolation(
-                    "Multi-tenant VM network policy must block RFC1918, link-local, and mDNS traffic"
+                    "Multi-tenant VM network policy must block RFC1918, CGNAT, multicast, link-local, and mDNS traffic"
                 )
             }
         }
@@ -226,8 +250,9 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
 }
 
 /// Generates deterministic macOS Packet Filter (`pf`) anchor rules that prevent
-/// guest VMs from scanning the host LAN, RFC1918 ranges, link-local services,
-/// or mDNS, and optionally route outbound traffic through a configured egress tunnel.
+/// guest VMs from scanning the host LAN, RFC1918 ranges, CGNAT (100.64.0.0/10),
+/// multicast (224.0.0.0/4, ff00::/8), link-local services, or mDNS, and optionally
+/// route outbound traffic through a configured egress tunnel.
 enum PacketFilterRuleGenerator {
     static let anchorName = "com.mac-runner.vm-isolation"
 
@@ -236,6 +261,15 @@ enum PacketFilterRuleGenerator {
         "172.16.0.0/12",
         "192.168.0.0/16",
         "fc00::/7"
+    ]
+
+    static let cgnatCIDRs = [
+        "100.64.0.0/10"
+    ]
+
+    static let multicastCIDRs = [
+        "224.0.0.0/4",
+        "ff00::/8"
     ]
 
     static let linkLocalAndLoopbackCIDRs = [
@@ -273,8 +307,14 @@ enum PacketFilterRuleGenerator {
         if policy.blockRFC1918 {
             blockedCIDRs.append(contentsOf: rfc1918CIDRs)
         }
+        if policy.blockCGNAT {
+            blockedCIDRs.append(contentsOf: cgnatCIDRs)
+        }
         if policy.blockLinkLocal {
             blockedCIDRs.append(contentsOf: linkLocalAndLoopbackCIDRs)
+        }
+        if policy.blockMulticast {
+            blockedCIDRs.append(contentsOf: multicastCIDRs)
         }
         if policy.blockMDNS {
             blockedCIDRs.append(contentsOf: mdnsAddresses)
@@ -282,7 +322,7 @@ enum PacketFilterRuleGenerator {
 
         lines.append("table <mac_runner_blocked_lan> const { \(blockedCIDRs.joined(separator: ", ")) }")
         lines.append("")
-        lines.append("# Block guest-to-host LAN, RFC1918, link-local, and loopback scanning")
+        lines.append("# Block guest-to-host LAN, RFC1918, CGNAT, multicast, link-local, and loopback scanning")
         lines.append("block drop in quick on \(iface) from any to <mac_runner_blocked_lan>")
 
         if policy.blockMDNS {
