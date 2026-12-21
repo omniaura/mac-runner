@@ -380,14 +380,26 @@ swift test
 
 ## Contributing
 
+We welcome contributions! External pull requests targeting `main` require accepting the [Ditto Contributor License Agreement (v1)](CLA.md) by commenting:
+
+```text
+I agree to the Ditto Contributor License Agreement (v1).
+```
+
 We use [Conventional Commits](https://www.conventionalcommits.org/) for automatic versioning:
 
 - `feat:` — New feature (minor bump)
 - `fix:` — Bug fix (patch bump)
 - `chore:` — No release
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CLA.md](CLA.md) for full guidelines.
 
 ## License
 
-MIT
+Mac Runner is licensed under the **Business Source License 1.1 (BSL 1.1)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+- **Permitted Production Use (Additional Use Grant):**
+  - Non-commercial personal or internal organizational use as a self-hosted GitHub Actions runner; and
+  - Production use strictly to participate as a miner / Apple Silicon compute provider on official Bittensor subnet(s) operated by Omni Aura LLC (including SN118 / Ditto Compute Network) or via the Ditto Desktop (`ditto-app`) opt-in compute sidecar.
+- **Prohibited Without Commercial License:** No other company, commercial service, competing Bittensor subnet, or third-party hosted macOS compute / runner-as-a-service network may commercially operate, offer, or wrap Mac Runner without a separate written commercial license from Omni Aura LLC.
+- **Change Date:** `2030-12-21` — converts to **Apache License, Version 2.0**.

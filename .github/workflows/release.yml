@@ -227,6 +227,16 @@ jobs:
             --timestamp \
             build/MacRunner.app
 
+          echo "Signing standalone arm64 sidecar binary..."
+          cp .build/arm64-apple-macosx/release/mac-runner build/mac-runner-darwin-arm64
+          chmod 0755 build/mac-runner-darwin-arm64
+          codesign --force --options runtime \
+            --entitlements scripts/MacRunner.entitlements \
+            --sign "$SIGNING_IDENTITY" \
+            --timestamp \
+            build/mac-runner-darwin-arm64
+          codesign --verify --strict --verbose=2 build/mac-runner-darwin-arm64
+
           echo "Verifying signature..."
           codesign --verify --deep --strict --verbose=2 build/MacRunner.app
 
@@ -260,6 +270,11 @@ jobs:
           echo "Stapling notarization ticket to app..."
           xcrun stapler staple build/MacRunner.app
           xcrun stapler validate build/MacRunner.app
+
+          echo "Notarizing standalone arm64 sidecar binary..."
+          ditto -c -k build/mac-runner-darwin-arm64 build/mac-runner-darwin-arm64-notarize.zip
+          ./scripts/notarize.sh build/mac-runner-darwin-arm64-notarize.zip
+          rm -f build/mac-runner-darwin-arm64-notarize.zip
 
           echo "Re-creating ZIP with stapled app..."
           rm -f "build/MacRunner-${VERSION}.zip"
@@ -337,10 +352,14 @@ jobs:
         env:
           VERSION: ${{ needs.check-release.outputs.version }}
           SHA256: ${{ steps.zip_final.outputs.sha256 }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           sed -i '' 's/version ".*"/version "'"${VERSION}"'"/' Casks/mac-runner.rb
           sed -i '' 's/sha256 .*/sha256 "'"${SHA256}"'"/' Casks/mac-runner.rb
-          echo "Updated cask to version ${VERSION} with SHA256 ${SHA256}"
+          sed -i '' 's|https://github.com/[^/]*/[^/]*/releases/download/|https://github.com/'"${GITHUB_REPOSITORY}"'/releases/download/|g' Casks/mac-runner.rb
+          sed -i '' 's|homepage "https://github.com/[^/]*/[^"]*"|homepage "https://github.com/'"${GITHUB_REPOSITORY}"'"|' Casks/mac-runner.rb
+          sed -i '' 's|For help: https://github.com/[^/]*/[^[:space:]]*|For help: https://github.com/'"${GITHUB_REPOSITORY}"'|' Casks/mac-runner.rb
+          echo "Updated cask to version ${VERSION} (repo ${GITHUB_REPOSITORY}) with SHA256 ${SHA256}"
           cat Casks/mac-runner.rb
 
       - name: Run semantic-release
@@ -356,11 +375,24 @@ jobs:
       - name: Upload artifacts to release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check-release.outputs.version }}
         run: |
+          (
+            cd build
+            shasum -a 256 \
+              mac-runner-darwin-arm64 \
+              "MacRunner-${VERSION}.zip" \
+              "MacRunner-${VERSION}.dmg" \
+              > SHA256SUMS.txt
+          )
+          cat build/SHA256SUMS.txt
           gh release upload "v${VERSION}" \
             "build/MacRunner-${VERSION}.zip" \
             "build/MacRunner-${VERSION}.dmg" \
+            "build/mac-runner-darwin-arm64" \
+            "build/SHA256SUMS.txt" \
+            --repo "${GH_REPO}" \
             --clobber
 
   # Step 4: Update Homebrew tap (runs on ubuntu, after release)
@@ -378,7 +410,7 @@ jobs:
       - name: Checkout homebrew-tap
         uses: actions/checkout@v4
         with:
-          repository: omniaura/homebrew-tap
+          repository: ${{ vars.HOMEBREW_TAP_REPO || 'omniaura/homebrew-tap' }}
           token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           path: homebrew-tap
 
