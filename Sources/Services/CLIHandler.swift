@@ -1795,21 +1795,16 @@ enum CLIHandler {
                 process.arguments = childArgs
 
                 // Forward SIGINT/SIGTERM to the sandboxed worker so it drains cleanly.
-                signal(SIGINT, SIG_IGN)
-                signal(SIGTERM, SIG_IGN)
-                let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-                let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                // Installed via a nonisolated helper so Swift 6 @MainActor isolation checks
+                // never trap (SIGTRAP) when the DispatchSource fires on a background queue.
                 try process.run()
+                // Scrub DITTO_API_TOKEN from the long-lived launcher immediately after the
+                // child inherits it so parent process inspection/core dumps cannot expose it.
+                _ = unsetenv("DITTO_API_TOKEN")
                 let childPID = process.processIdentifier
-                sigInt.setEventHandler { _ = kill(childPID, SIGINT) }
-                sigTerm.setEventHandler { _ = kill(childPID, SIGTERM) }
-                sigInt.resume()
-                sigTerm.resume()
+                let childSignalSources = Self.installChildForwardingSignalSources(childPID: childPID)
                 defer {
-                    sigInt.cancel()
-                    sigTerm.cancel()
-                    signal(SIGINT, SIG_DFL)
-                    signal(SIGTERM, SIG_DFL)
+                    Self.cancelSignalSources(childSignalSources)
                 }
 
                 process.waitUntilExit()
@@ -1829,23 +1824,11 @@ enum CLIHandler {
         do {
             let daemon = try WorkerDaemon(config: command.toDaemonConfig())
 
-            signal(SIGINT, SIG_IGN)
-            signal(SIGTERM, SIG_IGN)
-            let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-            let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-            sigIntSource.setEventHandler {
-                Task { await daemon.requestStop() }
-            }
-            sigTermSource.setEventHandler {
-                Task { await daemon.requestStop() }
-            }
-            sigIntSource.resume()
-            sigTermSource.resume()
+            // Installed via a nonisolated helper so Swift 6 @MainActor isolation checks
+            // never trap (SIGTRAP) when SIGINT/SIGTERM arrives on a background queue.
+            let daemonSignalSources = Self.installWorkerStopSignalSources(daemon: daemon)
             defer {
-                sigIntSource.cancel()
-                sigTermSource.cancel()
-                signal(SIGINT, SIG_DFL)
-                signal(SIGTERM, SIG_DFL)
+                Self.cancelSignalSources(daemonSignalSources)
             }
 
             let ready = try await daemon.run()
@@ -1860,6 +1843,48 @@ enum CLIHandler {
             writeStderr("Error: \(error.localizedDescription)\n")
             exitCode = 1
         }
+    }
+
+    /// Installs `SIGINT` and `SIGTERM` handlers outside `@MainActor` isolation so forwarding
+    /// signals to a sandboxed child process never triggers Swift 6 actor-isolation traps.
+    nonisolated static func installChildForwardingSignalSources(childPID: pid_t) -> [DispatchSourceSignal] {
+        let signals: [Int32] = [SIGINT, SIGTERM]
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        return signals.map { sig in
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            source.setEventHandler {
+                _ = Darwin.kill(childPID, sig)
+            }
+            source.resume()
+            return source
+        }
+    }
+
+    /// Installs `SIGINT` and `SIGTERM` handlers outside `@MainActor` isolation so requesting
+    /// graceful `WorkerDaemon` drain never triggers Swift 6 `@MainActor` `SIGTRAP` aborts.
+    nonisolated static func installWorkerStopSignalSources(daemon: WorkerDaemon) -> [DispatchSourceSignal] {
+        let signals: [Int32] = [SIGINT, SIGTERM]
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        return signals.map { sig in
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            source.setEventHandler {
+                Task {
+                    await daemon.requestStop()
+                }
+            }
+            source.resume()
+            return source
+        }
+    }
+
+    nonisolated static func cancelSignalSources(_ sources: [DispatchSourceSignal]) {
+        for source in sources {
+            source.cancel()
+        }
+        signal(SIGINT, SIG_DFL)
+        signal(SIGTERM, SIG_DFL)
     }
 
     private static func writeStderr(_ message: String) {

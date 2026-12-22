@@ -667,12 +667,14 @@ struct WorkerCommand: Equatable {
     var pollIntervalMs: Int = 500
     var heartbeatIntervalSec: Int = 30
     var maxSlots: Int = 2
+    var acceptComputeRisks: Bool = false
     var allowDevAttestation: Bool = false
     var selfTestRelay: Bool = false
     var readyFilePath: String?
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
+                                                      --accept-compute-risks
                                                       [--access-policy owner_only|public_pool]
                                                       [--egress-policy ditto_relay]
                                                       [--driver virtualization|sandboxed-workspace]
@@ -701,6 +703,7 @@ struct WorkerCommand: Equatable {
         var pollIntervalMs = 500
         var heartbeatIntervalSec = 30
         var maxSlots = 2
+        var acceptComputeRisks = false
         var allowDevAttestation = false
         var selfTestRelay = false
         var readyFilePath: String?
@@ -785,6 +788,9 @@ struct WorkerCommand: Equatable {
                 }
                 maxSlots = parsed
                 i += 2
+            case "--accept-compute-risks":
+                acceptComputeRisks = true
+                i += 1
             case "--allow-dev-attestation":
                 allowDevAttestation = true
                 i += 1
@@ -847,6 +853,7 @@ struct WorkerCommand: Equatable {
             pollIntervalMs: pollIntervalMs,
             heartbeatIntervalSec: heartbeatIntervalSec,
             maxSlots: maxSlots,
+            acceptComputeRisks: acceptComputeRisks,
             allowDevAttestation: allowDevAttestation,
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath
@@ -866,6 +873,7 @@ struct WorkerCommand: Equatable {
             pollIntervalMs: pollIntervalMs,
             heartbeatIntervalSec: heartbeatIntervalSec,
             maxSlots: maxSlots,
+            operatorConsent: acceptComputeRisks ? MacComputeConsentInput.standard() : nil,
             allowDevAttestation: allowDevAttestation,
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath

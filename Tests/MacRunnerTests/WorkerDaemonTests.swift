@@ -104,8 +104,9 @@ final class WorkerDaemonTests: XCTestCase {
 
     func testRelayEndpointNormalization() throws {
         XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tcp://127.0.0.1:443"), "127.0.0.1:443")
-        XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tls://egress.ditto.network:443/"), "egress.ditto.network:443")
         XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("egress.ditto.network:8443"), "egress.ditto.network:8443")
+        // Reject tls:// fail-closed until TLS transport is implemented so credentials are never downgraded to plaintext TCP.
+        XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("tls://egress.ditto.network:443/"))
         XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("http://bad-scheme.example:443"))
         XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("not-an-endpoint"))
     }
@@ -135,6 +136,14 @@ final class WorkerDaemonTests: XCTestCase {
         let daemonCfg = parsed.toDaemonConfig()
         XCTAssertFalse(daemonCfg.description.contains("ditto_test_bearer_token_987654321"))
         XCTAssertTrue(daemonCfg.description.contains("<redacted>"))
+        XCTAssertNil(daemonCfg.operatorConsent, "Consent must NOT be fabricated unless --accept-compute-risks is explicitly passed")
+
+        let consented = try WorkerCommand.parse([
+            "--backend-url", "https://api.ditto.network",
+            "--accept-compute-risks"
+        ], environment: env).get()
+        XCTAssertTrue(consented.acceptComputeRisks)
+        XCTAssertEqual(consented.toDaemonConfig().operatorConsent?.isComplete, true)
 
         // Fail-closed reject direct_residential egress policy
         let directRes = WorkerCommand.parse([
@@ -494,6 +503,7 @@ final class WorkerDaemonTests: XCTestCase {
             pollIntervalMs: 30,
             heartbeatIntervalSec: 30,
             maxSlots: 2,
+            operatorConsent: MacComputeConsentInput.standard(),
             allowDevAttestation: true,
             selfTestRelay: false,
             readyFilePath: readyFile.path,
@@ -621,6 +631,7 @@ final class WorkerDaemonTests: XCTestCase {
             driver: .sandboxedWorkspace,
             leaseRoot: leaseRoot.path,
             pollIntervalMs: 30,
+            operatorConsent: MacComputeConsentInput.standard(),
             allowDevAttestation: true,
             readyFilePath: readyFile.path
         )
@@ -671,6 +682,7 @@ final class WorkerDaemonTests: XCTestCase {
             egressPolicy: .dittoRelay,
             driver: .sandboxedWorkspace,
             leaseRoot: leaseRoot.path,
+            operatorConsent: MacComputeConsentInput.standard(),
             allowDevAttestation: true,
             selfTestRelay: true,
             readyFilePath: readyFile.path
@@ -762,6 +774,547 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertEqual(remainingCount, 0)
         let leaseDir = try await executor.leaseBaseDirectory(for: leaseId)
         XCTAssertFalse(FileManager.default.fileExists(atPath: leaseDir))
+    }
+
+    // MARK: - 5. HTTP 429 / 5xx Retry & Poll Backoff + Live SIGTERM Subprocess Drain
+
+    func testCompleteJobRetriesOnHTTP429AndTransient5xx() async throws {
+        let apiToken = "ditto_retry_complete_token"
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-retry-1",
+            relayEndpoint: "tcp://127.0.0.1:8443",
+            relaySessionToken: "unused",
+            queuedJobs: [],
+            completeScriptedStatuses: [429, 429, 503]
+        )
+        defer { backendServer.stop() }
+
+        let client = MacComputeBackendClient(
+            baseURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            completeMaxRetries: 5,
+            completeRetryBaseDelayNs: 20_000_000 // 20ms, 40ms, 80ms for fast deterministic test
+        )
+
+        let req = MacComputeCompleteJobRequest(
+            status: "completed",
+            error: nil,
+            result: .object(["exitCode": .int(0)])
+        )
+        try await client.completeJob(nodeId: "node-retry-1", jobId: "job-retry-ok", request: req)
+
+        XCTAssertEqual(backendServer.completeAttempts, 4, "Should retry 3 transient errors (429, 429, 503) and succeed on attempt 4")
+        XCTAssertEqual(backendServer.completedJobs.count, 1)
+        XCTAssertEqual(backendServer.completedJobs.first?.jobId, "job-retry-ok")
+
+        // Non-retryable 400 must fail immediately without burning retries.
+        let badServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-retry-1",
+            relayEndpoint: "tcp://127.0.0.1:8443",
+            relaySessionToken: "unused",
+            queuedJobs: [],
+            completeScriptedStatuses: [400, 200]
+        )
+        defer { badServer.stop() }
+
+        let badClient = MacComputeBackendClient(
+            baseURL: URL(string: "http://127.0.0.1:\(badServer.port)")!,
+            apiToken: apiToken,
+            completeMaxRetries: 5,
+            completeRetryBaseDelayNs: 20_000_000
+        )
+        do {
+            try await badClient.completeJob(nodeId: "node-retry-1", jobId: "job-bad-req", request: req)
+            XCTFail("Expected HTTP 400 to fail without retrying")
+        } catch let WorkerDaemonError.httpError(statusCode, _, _, _) {
+            XCTAssertEqual(statusCode, 400)
+        }
+        XCTAssertEqual(badServer.completeAttempts, 1, "HTTP 400 must not be retried")
+    }
+
+    func testWorkerPollBacksOffOnHTTP429AndRecovers() async throws {
+        let apiToken = "ditto_poll_backoff_token"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.backoff.sig"
+        let leaseId = "lease-backoff-1"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-backoff-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.1.2.3",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-backoff-1",
+            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relaySessionToken: relayJWT,
+            queuedJobs: [
+                makeJob(
+                    id: "job-after-429",
+                    leaseId: leaseId,
+                    nodeId: "node-backoff-1",
+                    kind: "start_vm",
+                    payload: .object(["leaseId": .string(leaseId)])
+                )
+            ],
+            pollScriptedStatuses: [429]
+        )
+        defer { backendServer.stop() }
+
+        let leaseRoot = tempDir.appendingPathComponent("backoff-leases", isDirectory: true)
+        let config = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            accessPolicy: .ownerOnly,
+            egressPolicy: .dittoRelay,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            pollIntervalMs: 30,
+            heartbeatIntervalSec: 60,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true
+        )
+
+        let daemon = try WorkerDaemon(config: config, logger: { _ in })
+        let runTask = Task { try await daemon.run() }
+
+        let deadline = Date().addingTimeInterval(6)
+        while backendServer.completedJobs.count < 1 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        await daemon.requestStop()
+        _ = try await runTask.value
+
+        XCTAssertEqual(backendServer.completedJobs.count, 1)
+        XCTAssertEqual(backendServer.completedJobs.first?.jobId, "job-after-429")
+        let timestamps = backendServer.pollTimestamps
+        XCTAssertGreaterThanOrEqual(timestamps.count, 2)
+        if timestamps.count >= 2 {
+            let delta = timestamps[1].timeIntervalSince(timestamps[0])
+            XCTAssertGreaterThanOrEqual(delta, 0.8, "Poll loop must back off ~1s after HTTP 429 instead of hammering at 30ms (actual: \(delta)s)")
+        }
+    }
+
+    func testWorkerCLIHandlesSIGTERMWithoutTrapAndExitsZeroAfterDrain() async throws {
+        // Locate the compiled `mac-runner` executable alongside the test bundle in .build/<config>.
+        let testBundleDir = Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
+        let executableCandidates = [
+            testBundleDir.appendingPathComponent("mac-runner"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent(".build/debug/mac-runner")
+        ]
+        guard let binaryURL = executableCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            throw XCTSkip("mac-runner executable not found alongside test bundle; run `swift build` first")
+        }
+
+        let apiToken = "ditto_sigterm_cli_token_xyz"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.sigterm.sig"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-sigterm-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "3.93.179.37",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-sigterm-1",
+            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relaySessionToken: relayJWT,
+            queuedJobs: []
+        )
+        defer { backendServer.stop() }
+
+        let readyFile = tempDir.appendingPathComponent("sigterm-ready.json")
+        let leaseRoot = tempDir.appendingPathComponent("sigterm-leases", isDirectory: true)
+
+        let proc = Process()
+        proc.executableURL = binaryURL
+        proc.arguments = [
+            "worker",
+            "--backend-url", "http://127.0.0.1:\(backendServer.port)",
+            "--driver", "sandboxed-workspace",
+            "--lease-root", leaseRoot.path,
+            "--ready-file", readyFile.path,
+            "--poll-interval-ms", "50",
+            "--accept-compute-risks",
+            "--allow-dev-attestation"
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["DITTO_API_TOKEN"] = apiToken
+        proc.environment = env
+
+        let stderrPipe = Pipe()
+        proc.standardOutput = Pipe()
+        proc.standardError = stderrPipe
+        try proc.run()
+        defer {
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
+        }
+
+        // Wait until the worker completes enrollment + relay auth and writes --ready-file.
+        let readyDeadline = Date().addingTimeInterval(10)
+        while !FileManager.default.fileExists(atPath: readyFile.path) && proc.isRunning && Date() < readyDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(proc.isRunning, "Worker exited prematurely before SIGTERM")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: readyFile.path), "Worker must write --ready-file once live")
+
+        // Send SIGTERM and confirm clean graceful drain + exit status 0 (never SIGTRAP).
+        XCTAssertEqual(Darwin.kill(proc.processIdentifier, SIGTERM), 0)
+
+        let exitDeadline = Date().addingTimeInterval(10)
+        while proc.isRunning && Date() < exitDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(proc.isRunning, "Worker did not exit after SIGTERM")
+
+        let stderrText = String(
+            data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+            encoding: .utf8
+        ) ?? ""
+        XCTAssertEqual(proc.terminationReason, .exit, "Worker must exit cleanly without signal trap (stderr: \(stderrText))")
+        XCTAssertEqual(proc.terminationStatus, 0, "Worker must exit with code 0 after SIGTERM drain (stderr: \(stderrText))")
+        XCTAssertEqual(backendServer.drainRequests.count, 1, "Worker must call /drain on SIGTERM")
+        XCTAssertEqual(backendServer.drainRequests.first?.reason, "worker_shutdown")
+    }
+
+    // MARK: - 6. Ditto Review Hardening Regression Tests
+
+    func testWorkerBlocksEnrollmentWhenOperatorConsentIsMissingOrIncomplete() async throws {
+        let apiToken = "ditto_consent_gate_token"
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-consent-1",
+            relayEndpoint: "tcp://127.0.0.1:8443",
+            relaySessionToken: "unused",
+            queuedJobs: []
+        )
+        defer { backendServer.stop() }
+
+        let leaseRoot = tempDir.appendingPathComponent("consent-leases", isDirectory: true)
+
+        // 1. Missing consent fails before ANY backend HTTP request.
+        let missingConfig = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            operatorConsent: nil,
+            allowDevAttestation: true
+        )
+        let missingDaemon = try WorkerDaemon(config: missingConfig, logger: { _ in })
+        do {
+            _ = try await missingDaemon.run()
+            XCTFail("Expected enrollment to fail when operatorConsent is nil")
+        } catch WorkerDaemonError.operatorConsentRequired {
+            // expected
+        }
+        XCTAssertEqual(backendServer.challengeRequests, 0, "Must block before /challenge")
+        XCTAssertTrue(backendServer.enrollRequests.isEmpty, "Must block before /enroll")
+
+        // 2. Incomplete consent (missing risk IDs) also fails before any network call.
+        let partialConsent = MacComputeConsentInput(
+            consentVersion: MacComputeConsentInput.currentConsentVersion,
+            acknowledgedAt: "2026-12-21T22:00:00Z",
+            acknowledgedRiskIds: ["separate_sidecar_bsl"]
+        )
+        let partialConfig = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            operatorConsent: partialConsent,
+            allowDevAttestation: true
+        )
+        let partialDaemon = try WorkerDaemon(config: partialConfig, logger: { _ in })
+        do {
+            _ = try await partialDaemon.run()
+            XCTFail("Expected enrollment to fail when operatorConsent is incomplete")
+        } catch WorkerDaemonError.operatorConsentRequired {
+            // expected
+        }
+        XCTAssertEqual(backendServer.challengeRequests, 0)
+        XCTAssertTrue(backendServer.enrollRequests.isEmpty)
+
+        // 3. Explicit complete consent is forwarded unchanged to backend /enroll.
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.consent.sig"
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-consent-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.9.8.7",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let okBackend = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-consent-1",
+            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relaySessionToken: relayJWT,
+            queuedJobs: []
+        )
+        defer { okBackend.stop() }
+
+        let explicitConsent = MacComputeConsentInput(
+            consentVersion: MacComputeConsentInput.currentConsentVersion,
+            acknowledgedAt: "2026-12-21T20:15:00Z",
+            acknowledgedRiskIds: MacComputeConsentInput.requiredRiskIDs
+        )
+        let okConfig = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(okBackend.port)")!,
+            apiToken: apiToken,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            operatorConsent: explicitConsent,
+            allowDevAttestation: true,
+            selfTestRelay: true
+        )
+        let okDaemon = try WorkerDaemon(config: okConfig, logger: { _ in })
+        _ = try await okDaemon.run()
+        XCTAssertEqual(okBackend.enrollRequests.first?.consent, explicitConsent)
+    }
+
+    func testReadFileReportsTruncatedFlagAccurately() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("trunc-leases", isDirectory: true)
+        let executor = try SandboxedWorkspaceExecutor(
+            leaseRoot: leaseRoot.path,
+            maxSlots: 2,
+            enforceSeatbeltOnExec: true
+        )
+        let leaseId = "lease-trunc-1"
+        let content = Data("0123456789ABCDEF".utf8) // 16 bytes
+
+        _ = await executor.execute(job: makeJob(
+            id: "w1",
+            leaseId: leaseId,
+            kind: "write_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/data.bin"),
+                "dataBase64": .string(content.base64EncodedString())
+            ])
+        ))
+
+        // Reading 8 bytes of a 16-byte file must set truncated: true.
+        let partial = await executor.execute(job: makeJob(
+            id: "r1",
+            leaseId: leaseId,
+            kind: "read_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/data.bin"),
+                "maxBytes": .int(8)
+            ])
+        ))
+        XCTAssertEqual(partial.status, "completed")
+        if case .object(let obj) = partial.result {
+            XCTAssertEqual(obj["truncated"], .bool(true))
+            if case .string(let b64) = obj["dataBase64"] {
+                XCTAssertEqual(Data(base64Encoded: b64), Data("01234567".utf8))
+            } else {
+                XCTFail("Missing dataBase64")
+            }
+        } else {
+            XCTFail("Unexpected partial read result")
+        }
+
+        // Reading exact size (16 bytes) must set truncated: false.
+        let exact = await executor.execute(job: makeJob(
+            id: "r2",
+            leaseId: leaseId,
+            kind: "read_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/data.bin"),
+                "maxBytes": .int(16)
+            ])
+        ))
+        XCTAssertEqual(exact.status, "completed")
+        if case .object(let obj) = exact.result {
+            XCTAssertEqual(obj["truncated"], .bool(false))
+        } else {
+            XCTFail("Unexpected exact read result")
+        }
+    }
+
+    func testExecReturnsPromptlyWhenBackgroundDescendantHoldsPipesOpen() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("descendant-leases", isDirectory: true)
+        let executor = try SandboxedWorkspaceExecutor(
+            leaseRoot: leaseRoot.path,
+            maxSlots: 2,
+            enforceSeatbeltOnExec: true
+        )
+        let leaseId = "lease-desc-1"
+        _ = await executor.execute(job: makeJob(
+            id: "s1",
+            leaseId: leaseId,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+
+        let start = Date()
+        let outcome = await executor.execute(job: makeJob(
+            id: "e1",
+            leaseId: leaseId,
+            kind: "exec",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "argv": .array([
+                    .string("/bin/sh"),
+                    .string("-c"),
+                    .string("printf 'parent-done\\n'; (/bin/sleep 4 &); exit 0")
+                ]),
+                "cwd": .string("/work"),
+                "timeoutSeconds": .int(10)
+            ])
+        ))
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertEqual(outcome.status, "completed")
+        XCTAssertLessThan(elapsed, 2.0, "handleExec must not block waiting on background descendant holding pipes open (took \(elapsed)s)")
+        if case .object(let obj) = outcome.result {
+            XCTAssertEqual(obj["exitCode"], .int(0))
+            XCTAssertEqual(obj["stdout"], .string("parent-done\n"))
+            XCTAssertEqual(obj["timedOut"], .bool(false))
+        } else {
+            XCTFail("Unexpected exec result: \(String(describing: outcome.result))")
+        }
+    }
+
+    func testVirtualizationExecutorRejectsDuplicateStartVMForSameLease() async throws {
+        let baseImg = tempDir.appendingPathComponent("base.img")
+        try Data(repeating: 0, count: 4096).write(to: baseImg)
+        let cloneRoot = tempDir.appendingPathComponent("vm-clones", isDirectory: true)
+        let registryURL = tempDir.appendingPathComponent("vm-registry.json")
+
+        let driver = InMemoryVMDriver(hostSupported: true, hostPhysicalCPUs: 12, hostMemoryBytes: 32 * 1_073_741_824)
+        let cloneManager = APFSCloneManager(rootDirectory: cloneRoot)
+        let vmManager = MacOSVMManager(
+            driver: driver,
+            cloneManager: cloneManager,
+            registryURL: registryURL,
+            maxConcurrentVMs: 2,
+            applyNetworkRulesDryRun: true,
+            hostPhysicalCPUs: 12,
+            hostMemoryBytes: 32 * 1_073_741_824
+        )
+        let executor = VirtualizationWorkerExecutor(
+            maxSlots: 2,
+            baseImagePath: baseImg.path,
+            vmManager: vmManager
+        )
+
+        let leaseId = UUID().uuidString.lowercased()
+        let first = await executor.execute(job: makeJob(
+            id: "vm-1",
+            leaseId: leaseId,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(leaseId), "vcpu": .int(2), "memoryGib": .int(4)])
+        ))
+        XCTAssertEqual(first.status, "completed", "First start_vm failed: \(first.error ?? "")")
+
+        let duplicate = await executor.execute(job: makeJob(
+            id: "vm-2",
+            leaseId: leaseId,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(leaseId), "vcpu": .int(2), "memoryGib": .int(4)])
+        ))
+        XCTAssertEqual(duplicate.status, "failed", "Duplicate start_vm for same lease must be rejected")
+        XCTAssertTrue(duplicate.error?.contains("already running") == true)
+
+        let activeAfterDup = await executor.activeLeaseCount
+        XCTAssertEqual(activeAfterDup, 1)
+        let allVMsBeforeStop = await vmManager.listVMs()
+        XCTAssertEqual(allVMsBeforeStop.count, 1, "Must not create an orphaned second VM")
+
+        let stop = await executor.execute(job: makeJob(
+            id: "vm-stop",
+            leaseId: leaseId,
+            kind: "stop_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+        XCTAssertEqual(stop.status, "completed")
+        let allVMsAfterStop = await vmManager.listVMs()
+        XCTAssertEqual(allVMsAfterStop.count, 0, "Stopping the lease must leave zero VMs behind")
+    }
+
+    func testRelayRenewalFailureBacksOffInsteadOfHammeringEveryPoll() async throws {
+        let apiToken = "ditto_renew_backoff_token"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.renew.sig"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-renew-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.5.6.7",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-renew-1",
+            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relaySessionToken: relayJWT,
+            queuedJobs: [],
+            egressSessionScriptedStatuses: [200, 503, 503, 503, 503]
+        )
+        defer { backendServer.stop() }
+
+        let leaseRoot = tempDir.appendingPathComponent("renew-leases", isDirectory: true)
+        let readyFile = tempDir.appendingPathComponent("renew-ready.json")
+        let config = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            pollIntervalMs: 30,
+            heartbeatIntervalSec: 60,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true,
+            readyFilePath: readyFile.path
+        )
+
+        let daemon = try WorkerDaemon(config: config, logger: { _ in })
+        let runTask = Task { try await daemon.run() }
+
+        // Wait until initial relay auth succeeds and ready file is written.
+        let readyDeadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: readyFile.path) && Date() < readyDeadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: readyFile.path))
+
+        // Kill the relay server so the bridge disconnects and triggers renewal, which will get 503.
+        relayServer.stop()
+        // Wait 450ms (~15 poll intervals at 30ms). With 1s renewal backoff, /egress-session must
+        // only be called at most once for the failed renewal (total <= 2 including initial bootstrap).
+        try await Task.sleep(nanoseconds: 450_000_000)
+
+        await daemon.requestStop()
+        _ = try await runTask.value
+
+        XCTAssertLessThanOrEqual(
+            backendServer.egressSessionRequests,
+            2,
+            "Failed relay renewal must back off instead of retrying every 30ms poll interval (got \(backendServer.egressSessionRequests) calls)"
+        )
     }
 
     // MARK: - Helpers
@@ -1023,11 +1576,16 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "test.mock-backend-server", attributes: .concurrent)
 
     private var _queuedJobs: [MacComputeJobView]
+    private var _pollScriptedStatuses: [Int]
+    private var _completeScriptedStatuses: [Int]
+    private var _egressSessionScriptedStatuses: [Int]
     private var _challengeRequests = 0
     private var _enrollRequests: [MacComputeEnrollRequest] = []
     private var _heartbeatRequests: [MacComputeHeartbeatRequest] = []
     private var _egressSessionRequests = 0
     private var _pollRequests = 0
+    private var _pollTimestamps: [Date] = []
+    private var _completeAttempts = 0
     private var _completedJobs: [CompletedJobRecord] = []
     private var _drainRequests: [MacComputeDrainRequest] = []
     private var _unauthorizedRequests = 0
@@ -1037,6 +1595,8 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
     var heartbeatRequests: [MacComputeHeartbeatRequest] { lock.withLock { _heartbeatRequests } }
     var egressSessionRequests: Int { lock.withLock { _egressSessionRequests } }
     var pollRequests: Int { lock.withLock { _pollRequests } }
+    var pollTimestamps: [Date] { lock.withLock { _pollTimestamps } }
+    var completeAttempts: Int { lock.withLock { _completeAttempts } }
     var completedJobs: [CompletedJobRecord] { lock.withLock { _completedJobs } }
     var drainRequests: [MacComputeDrainRequest] { lock.withLock { _drainRequests } }
     var unauthorizedRequests: Int { lock.withLock { _unauthorizedRequests } }
@@ -1046,13 +1606,19 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         assignedNodeId: String,
         relayEndpoint: String,
         relaySessionToken: String,
-        queuedJobs: [MacComputeJobView]
+        queuedJobs: [MacComputeJobView],
+        pollScriptedStatuses: [Int] = [],
+        completeScriptedStatuses: [Int] = [],
+        egressSessionScriptedStatuses: [Int] = []
     ) throws {
         self.expectedToken = expectedToken
         self.assignedNodeId = assignedNodeId
         self.relayEndpoint = relayEndpoint
         self.relaySessionToken = relaySessionToken
         self._queuedJobs = queuedJobs
+        self._pollScriptedStatuses = pollScriptedStatuses
+        self._completeScriptedStatuses = completeScriptedStatuses
+        self._egressSessionScriptedStatuses = egressSessionScriptedStatuses
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
@@ -1177,7 +1743,18 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
             }
 
         case "/api/v5/mac-compute/nodes/\(assignedNodeId)/egress-session":
-            lock.withLock { _egressSessionRequests += 1 }
+            let scriptedError: Int? = lock.withLock {
+                _egressSessionRequests += 1
+                if !_egressSessionScriptedStatuses.isEmpty {
+                    let status = _egressSessionScriptedStatuses.removeFirst()
+                    if status != 200 { return status }
+                }
+                return nil
+            }
+            if let errorStatus = scriptedError {
+                writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"relay session unavailable"}"#)
+                return
+            }
             let exp = ISO8601DateFormatter().string(from: Date().addingTimeInterval(900))
             let resp = MacComputeEgressSessionResponse(
                 nodeId: assignedNodeId,
@@ -1193,12 +1770,23 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
             }
 
         case "/api/v5/mac-compute/nodes/\(assignedNodeId)/jobs/poll":
-            let nextJob: MacComputeJobView? = lock.withLock {
+            let pollAction: (Int?, MacComputeJobView?) = lock.withLock {
                 _pollRequests += 1
-                if _queuedJobs.isEmpty { return nil }
-                return _queuedJobs.removeFirst()
+                _pollTimestamps.append(Date())
+                if !_pollScriptedStatuses.isEmpty {
+                    let status = _pollScriptedStatuses.removeFirst()
+                    if status != 200 {
+                        return (status, nil)
+                    }
+                }
+                if _queuedJobs.isEmpty { return (nil, nil) }
+                return (nil, _queuedJobs.removeFirst())
             }
-            let resp = MacComputePollResponse(job: nextJob)
+            if let errorStatus = pollAction.0 {
+                writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"rate limited"}"#)
+                return
+            }
+            let resp = MacComputePollResponse(job: pollAction.1)
             if let data = try? encoder.encode(resp) {
                 writeHTTPResponse(fd, status: 200, body: data)
             }
@@ -1213,6 +1801,18 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
             let prefix = "/api/v5/mac-compute/nodes/\(assignedNodeId)/jobs/"
             if req.path.hasPrefix(prefix), req.path.hasSuffix("/complete") {
                 let jobId = String(req.path.dropFirst(prefix.count).dropLast("/complete".count))
+                let scriptedError: Int? = lock.withLock {
+                    _completeAttempts += 1
+                    if !_completeScriptedStatuses.isEmpty {
+                        let status = _completeScriptedStatuses.removeFirst()
+                        if status != 200 { return status }
+                    }
+                    return nil
+                }
+                if let errorStatus = scriptedError {
+                    writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"transient error"}"#)
+                    return
+                }
                 if let complete = try? decoder.decode(MacComputeCompleteJobRequest.self, from: req.body) {
                     lock.withLock { _completedJobs.append(CompletedJobRecord(jobId: jobId, request: complete)) }
                     writeHTTPResponse(fd, status: 200, json: #"{"ok":true}"#)

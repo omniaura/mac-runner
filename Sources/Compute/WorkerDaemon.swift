@@ -52,6 +52,7 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
     var pollIntervalMs: Int
     var heartbeatIntervalSec: Int
     var maxSlots: Int
+    var operatorConsent: MacComputeConsentInput?
     var allowDevAttestation: Bool
     var selfTestRelay: Bool
     var readyFilePath: String?
@@ -70,6 +71,7 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         pollIntervalMs: Int = 500,
         heartbeatIntervalSec: Int = 30,
         maxSlots: Int = 2,
+        operatorConsent: MacComputeConsentInput? = nil,
         allowDevAttestation: Bool = false,
         selfTestRelay: Bool = false,
         readyFilePath: String? = nil,
@@ -87,6 +89,7 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         self.pollIntervalMs = max(25, pollIntervalMs)
         self.heartbeatIntervalSec = max(1, heartbeatIntervalSec)
         self.maxSlots = max(1, min(maxSlots, MacOSVMConstants.maxConcurrentMacOSVMs))
+        self.operatorConsent = operatorConsent
         self.allowDevAttestation = allowDevAttestation
         self.selfTestRelay = selfTestRelay
         self.readyFilePath = readyFilePath
@@ -105,7 +108,8 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
 enum WorkerDaemonError: LocalizedError, Equatable {
     case invalidBackendURL(String)
     case missingAPIToken
-    case httpError(statusCode: Int, path: String, message: String)
+    case operatorConsentRequired(String)
+    case httpError(statusCode: Int, path: String, message: String, retryAfterSeconds: TimeInterval? = nil)
     case decodingError(path: String, detail: String)
     case egressSessionUnavailable(String)
     case relayHandshakeFailed(String)
@@ -120,7 +124,9 @@ enum WorkerDaemonError: LocalizedError, Equatable {
             return "Invalid backend URL: \(msg)"
         case .missingAPIToken:
             return "DITTO_API_TOKEN environment variable is required and must be non-empty"
-        case .httpError(let statusCode, let path, let message):
+        case .operatorConsentRequired(let reason):
+            return "Operator consent required before enrollment: \(reason)"
+        case .httpError(let statusCode, let path, let message, _):
             return "Backend HTTP \(statusCode) on \(path): \(message)"
         case .decodingError(let path, let detail):
             return "Failed to decode backend response from \(path): \(detail)"
@@ -160,6 +166,15 @@ struct MacComputeConsentInput: Codable, Sendable, Equatable {
     var consentVersion: String
     var acknowledgedAt: String
     var acknowledgedRiskIds: [String]
+
+    var isComplete: Bool {
+        guard consentVersion == Self.currentConsentVersion,
+              !acknowledgedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        let acknowledged = Set(acknowledgedRiskIds)
+        return Self.requiredRiskIDs.allSatisfy { acknowledged.contains($0) }
+    }
 
     static func standard(at date: Date = Date()) -> MacComputeConsentInput {
         let formatter = ISO8601DateFormatter()
@@ -366,10 +381,20 @@ final class MacComputeBackendClient: @unchecked Sendable {
     let baseURL: URL
     private let apiToken: String
     private let session: URLSession
+    private let completeMaxRetries: Int
+    private let completeRetryBaseDelayNs: UInt64
 
-    init(baseURL: URL, apiToken: String, requestTimeoutSeconds: TimeInterval = 30) {
+    init(
+        baseURL: URL,
+        apiToken: String,
+        requestTimeoutSeconds: TimeInterval = 30,
+        completeMaxRetries: Int = 5,
+        completeRetryBaseDelayNs: UInt64 = 250_000_000
+    ) {
         self.baseURL = baseURL
         self.apiToken = apiToken
+        self.completeMaxRetries = max(0, completeMaxRetries)
+        self.completeRetryBaseDelayNs = max(1_000_000, completeRetryBaseDelayNs)
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = requestTimeoutSeconds
         sessionConfig.timeoutIntervalForResource = max(60, requestTimeoutSeconds * 2)
@@ -378,6 +403,20 @@ final class MacComputeBackendClient: @unchecked Sendable {
         sessionConfig.urlCache = nil
         sessionConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         self.session = URLSession(configuration: sessionConfig)
+    }
+
+    static func isRetryableHTTPStatus(_ statusCode: Int) -> Bool {
+        statusCode == 429 || (500...599).contains(statusCode)
+    }
+
+    private static func isRetryableURLError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet:
+            return true
+        default:
+            return false
+        }
     }
 
     deinit {
@@ -433,10 +472,33 @@ final class MacComputeBackendClient: @unchecked Sendable {
     ) async throws {
         let encodedNode = Self.escapePathSegment(nodeId)
         let encodedJob = Self.escapePathSegment(jobId)
-        _ = try await postRaw(
-            path: "/api/v5/mac-compute/nodes/\(encodedNode)/jobs/\(encodedJob)/complete",
-            body: request
-        )
+        let path = "/api/v5/mac-compute/nodes/\(encodedNode)/jobs/\(encodedJob)/complete"
+
+        var attempt = 0
+        while true {
+            do {
+                _ = try await postRaw(path: path, body: request)
+                return
+            } catch let WorkerDaemonError.httpError(statusCode, _, _, retryAfterSeconds)
+                where Self.isRetryableHTTPStatus(statusCode) && attempt < completeMaxRetries
+            {
+                let expDelayNs = min(completeRetryBaseDelayNs << UInt64(attempt), 4_000_000_000)
+                let headerDelayNs = retryAfterSeconds.map { UInt64(min(max($0, 0), 10.0) * 1_000_000_000) } ?? 0
+                let sleepNs = max(expDelayNs, headerDelayNs)
+                attempt += 1
+                try? await Task.sleep(nanoseconds: sleepNs)
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+            } catch let error where Self.isRetryableURLError(error) && attempt < completeMaxRetries {
+                let expDelayNs = min(completeRetryBaseDelayNs << UInt64(attempt), 4_000_000_000)
+                attempt += 1
+                try? await Task.sleep(nanoseconds: expDelayNs)
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+            }
+        }
     }
 
     func drain(nodeId: String, reason: String) async throws -> MacComputeDrainResponse? {
@@ -500,10 +562,14 @@ final class MacComputeBackendClient: @unchecked Sendable {
         guard (200...299).contains(http.statusCode) else {
             let bodyText = String(data: data.prefix(1024), encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let retryAfterSeconds: TimeInterval? = http.value(forHTTPHeaderField: "Retry-After")
+                .flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             throw WorkerDaemonError.httpError(
                 statusCode: http.statusCode,
                 path: path,
-                message: bodyText.isEmpty ? HTTPURLResponse.localizedString(forStatusCode: http.statusCode) : bodyText
+                message: bodyText.isEmpty ? HTTPURLResponse.localizedString(forStatusCode: http.statusCode) : bodyText,
+                retryAfterSeconds: retryAfterSeconds
             )
         }
         return data
@@ -934,8 +1000,22 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             data.append(buf, count: n)
         }
 
+        var truncated = false
+        if data.count == limit {
+            var probe = [UInt8](repeating: 0, count: 1)
+            var n: Int
+            repeat {
+                n = Darwin.read(fd, &probe, 1)
+            } while n < 0 && errno == EINTR
+            guard n >= 0 else {
+                throw WorkerDaemonError.driverError("Read error on '\(payload.path)' (errno \(errno))")
+            }
+            truncated = n > 0
+        }
+
         return .completed(.object([
-            "dataBase64": .string(data.base64EncodedString())
+            "dataBase64": .string(data.base64EncodedString()),
+            "truncated": .bool(truncated)
         ]))
     }
 
@@ -1020,52 +1100,180 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         let startClock = ContinuousClock.now
         try process.run()
 
-        let stdoutBox = BoundedOutputBox(limit: Self.maxExecOutputBytes)
-        let stderrBox = BoundedOutputBox(limit: Self.maxExecOutputBytes)
-        let ioGroup = DispatchGroup()
+        // Close parent's write ends immediately so EOF is observed as soon as child writers exit.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
 
         let stdoutHandle = stdoutPipe.fileHandleForReading
         let stderrHandle = stderrPipe.fileHandleForReading
-
-        ioGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            stdoutBox.drain(handle: stdoutHandle)
-            ioGroup.leave()
-        }
-        ioGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            stderrBox.drain(handle: stderrHandle)
-            ioGroup.leave()
+        defer {
+            try? stdoutHandle.close()
+            try? stderrHandle.close()
         }
 
-        var timedOut = false
-        if finished.wait(timeout: .now() + .seconds(timeoutSeconds)) == .timedOut {
-            timedOut = true
-            process.terminate()
-            if finished.wait(timeout: .now() + .seconds(1)) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = finished.wait(timeout: .now() + .seconds(1))
-            }
-        }
-        _ = ioGroup.wait(timeout: .now() + .seconds(2))
+        let drainResult = Self.drainProcessOutputWithPoll(
+            process: process,
+            finished: finished,
+            stdoutFD: stdoutHandle.fileDescriptor,
+            stderrFD: stderrHandle.fileDescriptor,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: Self.maxExecOutputBytes
+        )
 
         let elapsed = startClock.duration(to: ContinuousClock.now)
         let durationMs = Int64(elapsed.components.seconds) * 1000
             + Int64(elapsed.components.attoseconds / 1_000_000_000_000_000)
 
-        let stdoutSnap = stdoutBox.snapshot()
-        let stderrSnap = stderrBox.snapshot()
-        let exitCode: Int64 = timedOut ? 124 : Int64(process.terminationStatus)
+        let exitCode: Int64 = drainResult.timedOut ? 124 : Int64(process.terminationStatus)
 
         return .completed(.object([
             "exitCode": .int(exitCode),
-            "stdout": .string(String(decoding: stdoutSnap.data, as: UTF8.self)),
-            "stderr": .string(String(decoding: stderrSnap.data, as: UTF8.self)),
+            "stdout": .string(String(decoding: drainResult.stdout, as: UTF8.self)),
+            "stderr": .string(String(decoding: drainResult.stderr, as: UTF8.self)),
             "durationMs": .int(max(0, durationMs)),
-            "timedOut": .bool(timedOut),
-            "stdoutTruncated": .bool(stdoutSnap.truncated),
-            "stderrTruncated": .bool(stderrSnap.truncated)
+            "timedOut": .bool(drainResult.timedOut),
+            "stdoutTruncated": .bool(drainResult.stdoutTruncated),
+            "stderrTruncated": .bool(drainResult.stderrTruncated)
         ]))
+    }
+
+    private struct ExecDrainResult {
+        var stdout: Data
+        var stderr: Data
+        var stdoutTruncated: Bool
+        var stderrTruncated: Bool
+        var timedOut: Bool
+    }
+
+    /// Synchronously drains child stdout/stderr via `poll(2)` on non-blocking pipe descriptors.
+    /// Guarantees bounded completion even if a background descendant inherits and keeps stdout/stderr
+    /// open after the direct child exits, with zero background threads or concurrent snapshot races.
+    private static func drainProcessOutputWithPoll(
+        process: Process,
+        finished: DispatchSemaphore,
+        stdoutFD: Int32,
+        stderrFD: Int32,
+        timeoutSeconds: Int,
+        maxOutputBytes: Int
+    ) -> ExecDrainResult {
+        func setNonBlocking(_ fd: Int32) {
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+        }
+        setNonBlocking(stdoutFD)
+        setNonBlocking(stderrFD)
+
+        var stdoutData = Data()
+        var stderrData = Data()
+        var stdoutTruncated = false
+        var stderrTruncated = false
+        var stdoutOpen = stdoutFD >= 0
+        var stderrOpen = stderrFD >= 0
+        var timedOut = false
+        var sentTerm = false
+        var sentKill = false
+        var termSentAt: TimeInterval = 0
+        var postExitDeadline: TimeInterval?
+
+        let execDeadline = ProcessInfo.processInfo.systemUptime + TimeInterval(timeoutSeconds)
+        var readBuf = [UInt8](repeating: 0, count: 16_384)
+
+        func drainAvailable(fd: Int32, into data: inout Data, truncated: inout Bool) -> Bool {
+            while true {
+                let n = Darwin.read(fd, &readBuf, readBuf.count)
+                if n > 0 {
+                    let remaining = maxOutputBytes - data.count
+                    if remaining > 0 {
+                        if n <= remaining {
+                            data.append(readBuf, count: n)
+                        } else {
+                            data.append(readBuf, count: remaining)
+                            truncated = true
+                        }
+                    } else {
+                        truncated = true
+                    }
+                    continue
+                }
+                if n == 0 {
+                    return false
+                }
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return true }
+                return false
+            }
+        }
+
+        while stdoutOpen || stderrOpen || process.isRunning {
+            let now = ProcessInfo.processInfo.systemUptime
+
+            if process.isRunning {
+                if !sentTerm && now >= execDeadline {
+                    timedOut = true
+                    sentTerm = true
+                    termSentAt = now
+                    process.terminate()
+                } else if sentTerm && !sentKill && now >= termSentAt + 1.0 {
+                    sentKill = true
+                    _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                }
+            } else if postExitDeadline == nil {
+                // Allow a brief window to finish draining buffered pipe bytes after child exit,
+                // then stop cleanly even if a rogue descendant kept a pipe FD open.
+                postExitDeadline = now + 0.25
+            }
+
+            if !stdoutOpen && !stderrOpen {
+                if !process.isRunning { break }
+                _ = finished.wait(timeout: .now() + .milliseconds(50))
+                continue
+            }
+
+            if let exitDeadline = postExitDeadline, now >= exitDeadline {
+                if stdoutOpen { stdoutOpen = drainAvailable(fd: stdoutFD, into: &stdoutData, truncated: &stdoutTruncated) }
+                if stderrOpen { stderrOpen = drainAvailable(fd: stderrFD, into: &stderrData, truncated: &stderrTruncated) }
+                break
+            }
+
+            var pfds: [pollfd] = []
+            if stdoutOpen { pfds.append(pollfd(fd: stdoutFD, events: Int16(POLLIN), revents: 0)) }
+            if stderrOpen { pfds.append(pollfd(fd: stderrFD, events: Int16(POLLIN), revents: 0)) }
+
+            let ready = Darwin.poll(&pfds, nfds_t(pfds.count), 50)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 {
+                continue
+            }
+
+            for pfd in pfds {
+                if (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    if pfd.fd == stdoutFD && stdoutOpen {
+                        stdoutOpen = drainAvailable(fd: stdoutFD, into: &stdoutData, truncated: &stdoutTruncated)
+                    } else if pfd.fd == stderrFD && stderrOpen {
+                        stderrOpen = drainAvailable(fd: stderrFD, into: &stderrData, truncated: &stderrTruncated)
+                    }
+                }
+            }
+        }
+
+        if process.isRunning {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            _ = finished.wait(timeout: .now() + .seconds(1))
+        }
+
+        return ExecDrainResult(
+            stdout: stdoutData,
+            stderr: stderrData,
+            stdoutTruncated: stdoutTruncated,
+            stderrTruncated: stderrTruncated,
+            timedOut: timedOut
+        )
     }
 
     private func handleStopOrDeleteVM(_ job: MacComputeJobView, wipeWorkspace: Bool) throws -> WorkerJobOutcome {
@@ -1229,43 +1437,6 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     }
 }
 
-private final class BoundedOutputBox: @unchecked Sendable {
-    private let limit: Int
-    private let lock = NSLock()
-    private var data = Data()
-    private var truncated = false
-
-    init(limit: Int) {
-        self.limit = max(1, limit)
-    }
-
-    func drain(handle: FileHandle) {
-        while true {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break }
-            lock.lock()
-            let remaining = limit - data.count
-            if remaining > 0 {
-                if chunk.count <= remaining {
-                    data.append(chunk)
-                } else {
-                    data.append(chunk.prefix(remaining))
-                    truncated = true
-                }
-            } else {
-                truncated = true
-            }
-            lock.unlock()
-        }
-    }
-
-    func snapshot() -> (data: Data, truncated: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (data, truncated)
-    }
-}
-
 /// Virtualization.framework driver bridge for `mac-runner worker --driver virtualization`.
 /// Enforces strict userspace networking and fail-closed admission if no macOS base image is configured.
 actor VirtualizationWorkerExecutor: WorkerJobExecuting {
@@ -1279,9 +1450,10 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         maxSlots: Int = 2,
         baseImagePath: String? = nil,
         hardwareModelPath: String? = nil,
-        auxiliaryStoragePath: String? = nil
+        auxiliaryStoragePath: String? = nil,
+        vmManager: MacOSVMManager? = nil
     ) {
-        self.vmManager = MacOSVMManager(maxConcurrentVMs: maxSlots)
+        self.vmManager = vmManager ?? MacOSVMManager(maxConcurrentVMs: maxSlots)
         self.baseImagePath = baseImagePath
         self.hardwareModelPath = hardwareModelPath
         self.auxiliaryStoragePath = auxiliaryStoragePath
@@ -1302,6 +1474,9 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             do {
                 let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
                 let leaseId = try SandboxedWorkspaceExecutor.validateLeaseID(payload?.leaseId ?? job.leaseId)
+                guard leaseToVMID[leaseId] == nil else {
+                    return .failed("A VM is already running for lease '\(leaseId)'")
+                }
                 let vcpus = max(MacOSVMConstants.minimumVCPUs, payload?.vcpu ?? MacOSVMConstants.defaultVCPUs)
                 let memBytes = UInt64(max(2, payload?.memoryGib ?? 4)) * 1_073_741_824
                 let profile = VMProfile(
@@ -1384,6 +1559,8 @@ actor WorkerDaemon {
     private var relayClient: DittoEgressRelayClient?
     private var relayExpiresAt: Date?
     private var relayRenewAt: Date?
+    private var relayRetryNotBefore: Date?
+    private var relayRenewalFailureCount: Int = 0
     private var relayEgressIp: String?
     private var lastRelayRTTMs: Int?
     private var lastHeartbeatAt: Date?
@@ -1447,7 +1624,13 @@ actor WorkerDaemon {
     @discardableResult
     func run() async throws -> WorkerReadyStatus {
         // 1. Validate fail-closed egress policy before any network activity.
+        // 1. Fail-closed egress policy & explicit operator consent checks before any network I/O.
         try config.egressPolicy.validateForCurrentRuntime()
+        guard let operatorConsent = config.operatorConsent, operatorConsent.isComplete else {
+            throw WorkerDaemonError.operatorConsentRequired(
+                "Pass --accept-compute-risks (or supply complete consent for \(MacComputeConsentInput.currentConsentVersion)) acknowledging: \(MacComputeConsentInput.requiredRiskIDs.joined(separator: ", "))"
+            )
+        }
 
         // Ensure lease root exists with 0700 permissions.
         try FileManager.default.createDirectory(
@@ -1474,7 +1657,7 @@ actor WorkerDaemon {
             egressRelayEnforced: posture.egressRelayEnforced,
             seatbeltSandboxActive: posture.seatbeltSandboxActive,
             unprivilegedWorkerUser: posture.unprivilegedWorkerUser,
-            consent: MacComputeConsentInput.standard(),
+            consent: operatorConsent,
             hardware: MacComputeHardwareInfo.from(
                 capabilities: capabilities,
                 maxSlots: config.maxSlots,
@@ -1534,14 +1717,20 @@ actor WorkerDaemon {
 
         // 5. Main poll + heartbeat + relay-renewal loop.
         let pollNs = UInt64(config.pollIntervalMs) * 1_000_000
+        var pollRateLimitStreak = 0
         while !stopRequested && !Task.isCancelled {
-            // Auto-renew egress relay session before expiry (or reconnect if dropped).
+            // Auto-renew egress relay session before expiry (or reconnect if dropped),
+            // respecting bounded exponential retry backoff after transient failures.
             if shouldRenewRelaySession() {
                 do {
                     try await establishAuthenticatedRelaySession(nodeId: enrolledNodeId)
                 } catch {
-                    // Fail closed: drop active relay attachment so bridge drops guest frames until re-authed.
-                    logger("[mac-runner worker] egress relay renewal failed (fail-closed): \(error.localizedDescription)")
+                    // Fail closed: drop active relay attachment so bridge drops guest frames until re-authed,
+                    // and back off exponentially instead of hammering /egress-session every poll interval.
+                    relayRenewalFailureCount = min(relayRenewalFailureCount + 1, 6)
+                    let backoffSeconds = min(pow(2.0, Double(relayRenewalFailureCount - 1)), 60.0)
+                    relayRetryNotBefore = Date().addingTimeInterval(backoffSeconds)
+                    logger("[mac-runner worker] egress relay renewal failed (fail-closed; retry in \(Int(backoffSeconds))s): \(error.localizedDescription)")
                     bridge?.attachRelay(nil)
                     relayClient?.disconnect()
                     relayClient = nil
@@ -1559,9 +1748,11 @@ actor WorkerDaemon {
             }
 
             // Poll next queued job only while relay is connected (fail-closed).
+            var nextSleepNs = pollNs
             if bridge?.isRelayConfiguredAndConnected == true {
                 do {
                     if let job = try await backend.pollJob(nodeId: enrolledNodeId) {
+                        pollRateLimitStreak = 0
                         let outcome = await executor.execute(job: job)
                         let completeReq = MacComputeCompleteJobRequest(
                             status: outcome.status,
@@ -1575,18 +1766,45 @@ actor WorkerDaemon {
                         )
                         // Immediately check for another queued job without waiting a full poll interval.
                         continue
+                    } else {
+                        pollRateLimitStreak = 0
+                    }
+                } catch let WorkerDaemonError.httpError(statusCode, path, message, retryAfterSeconds) {
+                    if statusCode == 429 {
+                        pollRateLimitStreak = min(pollRateLimitStreak + 1, 4)
+                        let baseBackoffNs: UInt64 = 1_000_000_000 // 1s, 2s, 4s, 8s bounded backoff
+                        let expBackoffNs = min(baseBackoffNs << UInt64(pollRateLimitStreak - 1), 8_000_000_000)
+                        let headerBackoffNs = retryAfterSeconds.map { UInt64(min(max($0, 1.0), 15.0) * 1_000_000_000) } ?? 0
+                        nextSleepNs = max(pollNs, max(expBackoffNs, headerBackoffNs))
+                        logger("[mac-runner worker] poll/complete rate-limited (HTTP 429 on \(path)), backing off \(nextSleepNs / 1_000_000)ms: \(message)")
+                    } else {
+                        pollRateLimitStreak = 0
+                        logger("[mac-runner worker] poll/complete warning: HTTP \(statusCode) on \(path): \(message)")
                     }
                 } catch {
+                    pollRateLimitStreak = 0
                     logger("[mac-runner worker] poll/complete warning: \(error.localizedDescription)")
                 }
             }
 
-            try? await Task.sleep(nanoseconds: pollNs)
+            await sleepInterruptible(nanoseconds: nextSleepNs)
         }
 
         // 6. Graceful shutdown: drain node + disconnect bridge & relay cleanly.
         await shutdown(reason: "worker_shutdown")
         return ready
+    }
+
+    /// Sleeps in short slices so `requestStop()` / `SIGTERM` wakes graceful drain promptly
+    /// even when backing off from HTTP 429 rate limits.
+    private func sleepInterruptible(nanoseconds totalNs: UInt64) async {
+        let sliceNs: UInt64 = 50_000_000 // 50ms
+        var remaining = totalNs
+        while remaining > 0 && !stopRequested && !Task.isCancelled {
+            let chunk = min(remaining, sliceNs)
+            try? await Task.sleep(nanoseconds: chunk)
+            remaining -= chunk
+        }
     }
 
     /// Gracefully drains the enrolled node on the backend and disconnects the userspace bridge & relay.
@@ -1646,6 +1864,9 @@ actor WorkerDaemon {
     // MARK: - Egress Relay Session & Renewal
 
     private func shouldRenewRelaySession(now: Date = Date()) -> Bool {
+        if let retryAt = relayRetryNotBefore, now < retryAt {
+            return false
+        }
         guard let client = relayClient, client.isConnected, client.isAuthenticated else {
             return true
         }
@@ -1675,7 +1896,7 @@ actor WorkerDaemon {
                 timeoutSeconds: config.relayTimeoutSeconds
             )
             let pingStart = ContinuousClock.now
-            pong = try client.ping()
+            pong = try client.ping(timeoutSeconds: config.relayTimeoutSeconds)
             let pingElapsed = pingStart.duration(to: ContinuousClock.now)
             rttMs = max(
                 1,
@@ -1709,6 +1930,8 @@ actor WorkerDaemon {
         let renewMargin = min(60.0, max(1.0, remaining * 0.2))
         self.relayExpiresAt = effectiveExpiry
         self.relayRenewAt = effectiveExpiry.addingTimeInterval(-renewMargin)
+        self.relayRenewalFailureCount = 0
+        self.relayRetryNotBefore = nil
         self.relayEgressIp = pong.egressIp ?? authResult.egressIp
         self.lastRelayRTTMs = rttMs
 
