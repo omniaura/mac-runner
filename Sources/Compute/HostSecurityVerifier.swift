@@ -513,14 +513,136 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
     var secureEnclaveAvailable: Bool
     var secureEnclaveKeyBacked: Bool
     var vmLockdownCompliant: Bool
+    /// True only when `VZFileHandleNetworkDeviceAttachment` userspace isolation is enforced
+    /// and host `vmnet` NAT (`VZNATNetworkDeviceAttachment`) is disabled.
+    var userspaceNetworkIsolated: Bool
+    /// True only when a fail-closed Ditto Egress Relay is configured and enforced (`ditto_relay`).
+    var egressRelayEnforced: Bool
+    /// Active wire-level egress routing policy (`ditto_relay` default; `direct_residential` rejected today).
+    var egressPolicy: EgressPolicy
+    /// True only when the worker runs as a non-root account separate from the interactive user or sandbox-confined.
+    var unprivilegedWorkerUser: Bool
+    /// True only when the worker process is actively confined inside a macOS Seatbelt sandbox.
+    var seatbeltSandboxActive: Bool
     /// Highest security tier this host satisfies without dev overrides.
     var highestEligibleTier: SecurityTier
     var tier2Eligible: Bool
     var tier2StrictMDMEligible: Bool
+    /// True when all 4 self-hostable isolation gates + `ditto_relay` egress policy are active for `public_pool`.
+    var publicPoolIsolationReady: Bool
     /// Explicit human- and machine-readable reasons blocking Tier 2 (or requested tier) eligibility.
     var blockingReasons: [String]
     /// Explicit reasons blocking Tier 2 Strict MDM eligibility.
     var strictMDMBlockingReasons: [String]
+    /// Explicit reasons blocking `public_pool` self-hostable isolation readiness.
+    var publicPoolBlockingReasons: [String]
+
+    init(
+        collectedAt: Date,
+        sip: SIPStatus,
+        ssv: SSVStatus,
+        bootSecurity: BootSecurityPolicy,
+        bootSecuritySource: String,
+        codeSignature: CodeSignaturePosture,
+        debuggerAttached: Bool,
+        denyAttachResult: DenyAttachResult,
+        mdm: MDMPosture,
+        secureEnclaveAvailable: Bool,
+        secureEnclaveKeyBacked: Bool,
+        vmLockdownCompliant: Bool,
+        userspaceNetworkIsolated: Bool = false,
+        egressRelayEnforced: Bool = false,
+        egressPolicy: EgressPolicy = .dittoRelay,
+        unprivilegedWorkerUser: Bool = false,
+        seatbeltSandboxActive: Bool = false,
+        highestEligibleTier: SecurityTier,
+        tier2Eligible: Bool,
+        tier2StrictMDMEligible: Bool,
+        publicPoolIsolationReady: Bool = false,
+        blockingReasons: [String],
+        strictMDMBlockingReasons: [String],
+        publicPoolBlockingReasons: [String] = []
+    ) {
+        self.collectedAt = collectedAt
+        self.sip = sip
+        self.ssv = ssv
+        self.bootSecurity = bootSecurity
+        self.bootSecuritySource = bootSecuritySource
+        self.codeSignature = codeSignature
+        self.debuggerAttached = debuggerAttached
+        self.denyAttachResult = denyAttachResult
+        self.mdm = mdm
+        self.secureEnclaveAvailable = secureEnclaveAvailable
+        self.secureEnclaveKeyBacked = secureEnclaveKeyBacked
+        self.vmLockdownCompliant = vmLockdownCompliant
+        self.userspaceNetworkIsolated = userspaceNetworkIsolated
+        self.egressRelayEnforced = egressRelayEnforced
+        self.egressPolicy = egressPolicy
+        self.unprivilegedWorkerUser = unprivilegedWorkerUser
+        self.seatbeltSandboxActive = seatbeltSandboxActive
+        self.highestEligibleTier = highestEligibleTier
+        self.tier2Eligible = tier2Eligible
+        self.tier2StrictMDMEligible = tier2StrictMDMEligible
+        self.publicPoolIsolationReady = publicPoolIsolationReady
+        self.blockingReasons = blockingReasons
+        self.strictMDMBlockingReasons = strictMDMBlockingReasons
+        self.publicPoolBlockingReasons = publicPoolBlockingReasons
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        collectedAt = try c.decode(Date.self, forKey: .collectedAt)
+        sip = try c.decode(SIPStatus.self, forKey: .sip)
+        ssv = try c.decode(SSVStatus.self, forKey: .ssv)
+        bootSecurity = try c.decode(BootSecurityPolicy.self, forKey: .bootSecurity)
+        bootSecuritySource = try c.decode(String.self, forKey: .bootSecuritySource)
+        codeSignature = try c.decode(CodeSignaturePosture.self, forKey: .codeSignature)
+        debuggerAttached = try c.decode(Bool.self, forKey: .debuggerAttached)
+        denyAttachResult = try c.decode(DenyAttachResult.self, forKey: .denyAttachResult)
+        mdm = try c.decode(MDMPosture.self, forKey: .mdm)
+        secureEnclaveAvailable = try c.decode(Bool.self, forKey: .secureEnclaveAvailable)
+        secureEnclaveKeyBacked = try c.decode(Bool.self, forKey: .secureEnclaveKeyBacked)
+        vmLockdownCompliant = try c.decode(Bool.self, forKey: .vmLockdownCompliant)
+        userspaceNetworkIsolated = try c.decodeIfPresent(Bool.self, forKey: .userspaceNetworkIsolated) ?? false
+        egressRelayEnforced = try c.decodeIfPresent(Bool.self, forKey: .egressRelayEnforced) ?? false
+        egressPolicy = try c.decodeIfPresent(EgressPolicy.self, forKey: .egressPolicy) ?? .dittoRelay
+        unprivilegedWorkerUser = try c.decodeIfPresent(Bool.self, forKey: .unprivilegedWorkerUser) ?? false
+        seatbeltSandboxActive = try c.decodeIfPresent(Bool.self, forKey: .seatbeltSandboxActive) ?? false
+        highestEligibleTier = try c.decode(SecurityTier.self, forKey: .highestEligibleTier)
+        tier2Eligible = try c.decode(Bool.self, forKey: .tier2Eligible)
+        tier2StrictMDMEligible = try c.decode(Bool.self, forKey: .tier2StrictMDMEligible)
+        publicPoolIsolationReady = try c.decodeIfPresent(Bool.self, forKey: .publicPoolIsolationReady) ?? false
+        blockingReasons = try c.decode([String].self, forKey: .blockingReasons)
+        strictMDMBlockingReasons = try c.decode([String].self, forKey: .strictMDMBlockingReasons)
+        publicPoolBlockingReasons = try c.decodeIfPresent([String].self, forKey: .publicPoolBlockingReasons) ?? []
+    }
+
+    /// Evaluates self-hostable `public_pool` isolation blocking reasons deterministically.
+    static func computePublicPoolBlockingReasons(
+        userspaceNetworkIsolated: Bool,
+        egressRelayEnforced: Bool,
+        egressPolicy: EgressPolicy,
+        unprivilegedWorkerUser: Bool,
+        seatbeltSandboxActive: Bool
+    ) -> [String] {
+        var reasons: [String] = []
+        if !userspaceNetworkIsolated {
+            reasons.append("userspace-network-isolation-not-enforced")
+        }
+        if !egressRelayEnforced {
+            reasons.append("egress-relay-not-enforced")
+        }
+        if !egressPolicy.isCurrentlyAuthorized || egressPolicy != .dittoRelay {
+            reasons.append("egress-policy-not-authorized-for-public-pool:\(egressPolicy.rawValue)")
+        }
+        if !unprivilegedWorkerUser {
+            reasons.append("unprivileged-worker-user-not-enforced")
+        }
+        if !seatbeltSandboxActive {
+            reasons.append("seatbelt-sandbox-not-active")
+        }
+        return reasons
+    }
 
     /// Evaluates whether this host posture satisfies `targetTier` (with optional pinned Team ID).
     func blockingReasons(
@@ -664,6 +786,11 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable: Bool,
         secureEnclaveKeyBacked: Bool,
         vmLockdownCompliant: Bool = true,
+        userspaceNetworkIsolated: Bool = false,
+        egressRelayEnforced: Bool = false,
+        egressPolicy: EgressPolicy = .dittoRelay,
+        unprivilegedWorkerUser: Bool = false,
+        seatbeltSandboxActive: Bool = false,
         expectedTeamID: String? = nil
     ) -> HostSecurityPosture {
         let tier2Reasons = computeBlockingReasons(
@@ -690,6 +817,13 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             targetTier: .tier2StrictMDM,
             expectedTeamID: expectedTeamID
         )
+        let publicPoolReasons = computePublicPoolBlockingReasons(
+            userspaceNetworkIsolated: userspaceNetworkIsolated,
+            egressRelayEnforced: egressRelayEnforced,
+            egressPolicy: egressPolicy,
+            unprivilegedWorkerUser: unprivilegedWorkerUser,
+            seatbeltSandboxActive: seatbeltSandboxActive
+        )
 
         let tier2OK = tier2Reasons.isEmpty
         let strictOK = strictReasons.isEmpty
@@ -708,11 +842,18 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             secureEnclaveAvailable: secureEnclaveAvailable,
             secureEnclaveKeyBacked: secureEnclaveKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            userspaceNetworkIsolated: userspaceNetworkIsolated,
+            egressRelayEnforced: egressRelayEnforced,
+            egressPolicy: egressPolicy,
+            unprivilegedWorkerUser: unprivilegedWorkerUser,
+            seatbeltSandboxActive: seatbeltSandboxActive,
             highestEligibleTier: highest,
             tier2Eligible: tier2OK,
             tier2StrictMDMEligible: strictOK,
+            publicPoolIsolationReady: publicPoolReasons.isEmpty,
             blockingReasons: tier2Reasons,
-            strictMDMBlockingReasons: strictReasons
+            strictMDMBlockingReasons: strictReasons,
+            publicPoolBlockingReasons: publicPoolReasons
         )
     }
 }
@@ -727,6 +868,7 @@ enum HostSecurityVerifier {
         antiTamper: any AntiTamperChecking = AntiTamperGuard(),
         enforceDenyAttach: Bool = false,
         vmLockdownCompliant: Bool = true,
+        networkPolicy: VMNetworkPolicy? = nil,
         expectedTeamID: String? = nil,
         mdmAttestationCertPath: String? = nil,
         mdmPinnedRootCertPath: String? = nil,
@@ -755,6 +897,25 @@ enum HostSecurityVerifier {
             seKeyBacked = false
         }
 
+        // Resolve effective VM network isolation policy (never claims userspace isolation unless enforced).
+        let effectiveNetPolicy: VMNetworkPolicy
+        if let explicit = networkPolicy {
+            effectiveNetPolicy = explicit
+        } else if let savedCompute = try? ConfigService().loadConfig().settings.compute,
+                  let savedPolicy = try? savedCompute.effectiveNetworkPolicy() {
+            effectiveNetPolicy = savedPolicy
+        } else {
+            effectiveNetPolicy = .egressTunnelDefault
+        }
+
+        let userspaceNetIsolated = (effectiveNetPolicy.attachmentKind == .userspaceFileHandle)
+        let relayEnforced = userspaceNetIsolated &&
+            effectiveNetPolicy.mode == .egressTunnel &&
+            effectiveNetPolicy.egressPolicy == .dittoRelay &&
+            (effectiveNetPolicy.egressTunnel?.endpoint?.isEmpty == false)
+        let seatbeltActive = WorkerSandbox.isCurrentProcessSandboxed()
+        let unprivilegedUser = WorkerSandbox.isUnprivilegedWorkerUser(seatbeltActive: seatbeltActive)
+
         return HostSecurityPosture.build(
             collectedAt: Date(),
             sip: sip,
@@ -767,7 +928,12 @@ enum HostSecurityVerifier {
             mdm: mdm,
             secureEnclaveAvailable: seAvailable,
             secureEnclaveKeyBacked: seKeyBacked,
-            vmLockdownCompliant: vmLockdownCompliant,
+            vmLockdownCompliant: vmLockdownCompliant && effectiveNetPolicy.attachmentKind != .hostNAT,
+            userspaceNetworkIsolated: userspaceNetIsolated,
+            egressRelayEnforced: relayEnforced,
+            egressPolicy: effectiveNetPolicy.egressPolicy,
+            unprivilegedWorkerUser: unprivilegedUser,
+            seatbeltSandboxActive: seatbeltActive,
             expectedTeamID: expectedTeamID
         )
     }

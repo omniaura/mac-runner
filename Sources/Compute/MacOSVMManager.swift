@@ -14,8 +14,9 @@ actor MacOSVMManager {
     private let registryURL: URL
     private var maxConcurrentVMs: Int
     private let applyNetworkRulesDryRun: Bool
-    private let hostPhysicalCPUs: Int
-    private let hostMemoryBytes: UInt64
+    let hostPhysicalCPUs: Int
+    let hostMemoryBytes: UInt64
+    let maxDiskBytesPerVM: UInt64
 
     private var instances: [UUID: VMInstance] = [:]
     /// Monotonic per-VM lifecycle epoch to prevent stale async stop/start completions from clobbering newer transitions.
@@ -29,7 +30,8 @@ actor MacOSVMManager {
         maxConcurrentVMs: Int = MacOSVMConstants.maxConcurrentMacOSVMs,
         applyNetworkRulesDryRun: Bool = false,
         hostPhysicalCPUs: Int = ProcessInfo.processInfo.processorCount,
-        hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+        hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        maxDiskBytesPerVM: UInt64 = HostGuardrailPolicy.defaultMaxDiskBytesPerVM
     ) {
         self.driver = driver
         self.cloneManager = cloneManager
@@ -39,6 +41,7 @@ actor MacOSVMManager {
         self.applyNetworkRulesDryRun = applyNetworkRulesDryRun
         self.hostPhysicalCPUs = hostPhysicalCPUs
         self.hostMemoryBytes = hostMemoryBytes
+        self.maxDiskBytesPerVM = max(1, maxDiskBytesPerVM)
         self.instances = Self.loadRegistry(from: self.registryURL)
     }
 
@@ -85,6 +88,22 @@ actor MacOSVMManager {
         await driver.metrics(for: id)
     }
 
+    /// Returns total allocated vCPUs and RAM bytes across all currently active hardware-slot VMs.
+    func activeAllocatedResources() -> (vcpus: Int, memoryBytes: UInt64) {
+        var vcpus = 0
+        var mem: UInt64 = 0
+        for vm in instances.values where vm.state.occupiesHardwareSlot {
+            vcpus += vm.profile.quota.vcpus
+            mem = mem &+ vm.profile.quota.memoryBytes
+        }
+        return (vcpus, mem)
+    }
+
+    /// Returns live APFS workspace disk usage in bytes for `id`.
+    func workspaceDiskUsageBytes(for id: UUID) -> UInt64 {
+        cloneManager.workspaceDiskUsageBytes(for: id)
+    }
+
     // MARK: - Lifecycle
 
     /// Provisions a new ephemeral macOS VM by validating its profile and creating
@@ -104,12 +123,14 @@ actor MacOSVMManager {
         let vmID = UUID()
         let baseImageURL = URL(fileURLWithPath: profile.baseImagePath)
         let auxURL = profile.auxiliaryStorageTemplatePath.map { URL(fileURLWithPath: $0) }
+        let effectiveDiskCap = min(profile.quota.diskBytes, maxDiskBytesPerVM)
 
         let snapshot = try cloneManager.createEphemeralSnapshot(
             vmID: vmID,
             baseImageURL: baseImageURL,
             auxiliaryStorageTemplateURL: auxURL,
-            forceFallbackCopy: forceFallbackCopy
+            forceFallbackCopy: forceFallbackCopy,
+            maxDiskBytes: effectiveDiskCap
         )
 
         let instance = VMInstance(

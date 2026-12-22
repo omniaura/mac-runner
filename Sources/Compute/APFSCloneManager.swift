@@ -17,12 +17,20 @@ struct EphemeralVMSnapshot: Sendable, Equatable {
 }
 
 /// Manages ephemeral APFS clone-on-write (`clonefile(2)`) VM disk snapshots
-/// with automatic sparse-copy fallback and guaranteed teardown cleanup.
+/// with automatic sparse-copy fallback, hard per-VM disk quota enforcement,
+/// and guaranteed teardown cleanup.
 struct APFSCloneManager: Sendable {
-    let rootDirectory: URL
+    static let defaultMaxDiskBytes: UInt64 = HostGuardrailPolicy.defaultMaxDiskBytesPerVM
 
-    init(rootDirectory: URL = APFSCloneManager.defaultRootDirectory()) {
+    let rootDirectory: URL
+    let defaultMaxDiskBytes: UInt64
+
+    init(
+        rootDirectory: URL = APFSCloneManager.defaultRootDirectory(),
+        defaultMaxDiskBytes: UInt64 = APFSCloneManager.defaultMaxDiskBytes
+    ) {
         self.rootDirectory = rootDirectory
+        self.defaultMaxDiskBytes = max(1, defaultMaxDiskBytes)
     }
 
     static func defaultRootDirectory(
@@ -35,15 +43,23 @@ struct APFSCloneManager: Sendable {
 
     /// Creates an isolated workspace directory (`0o700`) for `vmID` and clones the base disk
     /// image (and optional auxiliary storage) using APFS CoW `clonefile(2)` (`CLONE_NOFOLLOW`)
-    /// with `0o600` file permissions.
+    /// with `0o600` file permissions, enforcing `maxDiskBytes` (default 32 GiB) before and after cloning.
     func createEphemeralSnapshot(
         vmID: UUID,
         baseImageURL: URL,
         auxiliaryStorageTemplateURL: URL? = nil,
-        forceFallbackCopy: Bool = false
+        forceFallbackCopy: Bool = false,
+        maxDiskBytes: UInt64? = nil
     ) throws -> EphemeralVMSnapshot {
         let fm = FileManager.default
+        let effectiveMaxDiskBytes = maxDiskBytes ?? defaultMaxDiskBytes
         try validateSourcePath(baseImageURL, label: "baseImagePath")
+
+        // Pre-clone quota check on source image size to prevent cloning oversized images.
+        let baseUsage = Self.itemDiskUsageBytes(at: baseImageURL)
+        if baseUsage > effectiveMaxDiskBytes {
+            throw MacOSVMError.diskQuotaExceeded(usedBytes: baseUsage, limitBytes: effectiveMaxDiskBytes)
+        }
 
         try fm.createDirectory(
             at: rootDirectory,
@@ -99,6 +115,13 @@ struct APFSCloneManager: Sendable {
             }
         }
 
+        // Post-clone workspace disk quota verification (fail-closed: wipe immediately if over cap).
+        let workspaceUsage = Self.workspaceDiskUsageBytes(at: workspaceDir)
+        if workspaceUsage > effectiveMaxDiskBytes {
+            try? fm.removeItem(at: workspaceDir)
+            throw MacOSVMError.diskQuotaExceeded(usedBytes: workspaceUsage, limitBytes: effectiveMaxDiskBytes)
+        }
+
         return EphemeralVMSnapshot(
             vmID: vmID,
             workspaceDirectory: workspaceDir,
@@ -106,6 +129,61 @@ struct APFSCloneManager: Sendable {
             auxiliaryStorageURL: auxDestURL,
             cloneMethod: method
         )
+    }
+
+    /// Computes total disk usage (in bytes) of an ephemeral VM workspace without following symlinks.
+    /// Uses `max(st_size, st_blocks * 512)` per regular file so both real writes and sparse-file
+    /// expansions count against the hard per-VM APFS disk quota.
+    func workspaceDiskUsageBytes(for vmID: UUID) -> UInt64 {
+        let workspaceDir = rootDirectory.appendingPathComponent(vmID.uuidString, isDirectory: true)
+        return Self.workspaceDiskUsageBytes(at: workspaceDir)
+    }
+
+    /// Verifies that `vmID`'s workspace stays within `maxDiskBytes`, returning current bytes used
+    /// or throwing `MacOSVMError.diskQuotaExceeded` if breached.
+    @discardableResult
+    func enforceDiskQuota(for vmID: UUID, maxDiskBytes: UInt64? = nil) throws -> UInt64 {
+        let limit = maxDiskBytes ?? defaultMaxDiskBytes
+        let used = workspaceDiskUsageBytes(for: vmID)
+        if used > limit {
+            throw MacOSVMError.diskQuotaExceeded(usedBytes: used, limitBytes: limit)
+        }
+        return used
+    }
+
+    static func workspaceDiskUsageBytes(at directoryURL: URL) -> UInt64 {
+        var st = stat()
+        guard lstat(directoryURL.path, &st) == 0 else { return 0 }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFLNK { return 0 }
+        if fileType == S_IFREG {
+            return regularFileFootprintBytes(st)
+        }
+        guard fileType == S_IFDIR else { return 0 }
+
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return 0
+        }
+
+        var total: UInt64 = 0
+        for child in children {
+            total = total &+ workspaceDiskUsageBytes(at: child)
+        }
+        return total
+    }
+
+    private static func itemDiskUsageBytes(at url: URL) -> UInt64 {
+        workspaceDiskUsageBytes(at: url)
+    }
+
+    private static func regularFileFootprintBytes(_ st: stat) -> UInt64 {
+        let logical = st.st_size > 0 ? UInt64(st.st_size) : 0
+        let allocated = st.st_blocks > 0 ? UInt64(st.st_blocks) * 512 : 0
+        return max(logical, allocated)
     }
 
     /// Validates that a source image/template path is absolute, contains no traversal or NUL bytes,

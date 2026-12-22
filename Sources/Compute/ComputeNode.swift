@@ -9,6 +9,9 @@ struct HostProtectionSnapshot: Sendable, Equatable {
     var powerState: PowerState?
     var availableDiskBytes: Int64?
     var currentResourceUsage: RunnerResourceUsage
+    var thermalState: HostThermalLevel
+    var interactiveUserIdleSeconds: TimeInterval?
+    var guardrails: HostGuardrailPolicy
     var now: Date
     var calendar: Calendar
 
@@ -18,6 +21,9 @@ struct HostProtectionSnapshot: Sendable, Equatable {
         powerState: PowerState? = nil,
         availableDiskBytes: Int64? = nil,
         currentResourceUsage: RunnerResourceUsage = .zero,
+        thermalState: HostThermalLevel = .nominal,
+        interactiveUserIdleSeconds: TimeInterval? = nil,
+        guardrails: HostGuardrailPolicy = .default,
         now: Date = Date(),
         calendar: Calendar = .current
     ) {
@@ -26,8 +32,36 @@ struct HostProtectionSnapshot: Sendable, Equatable {
         self.powerState = powerState
         self.availableDiskBytes = availableDiskBytes
         self.currentResourceUsage = currentResourceUsage
+        self.thermalState = thermalState
+        self.interactiveUserIdleSeconds = interactiveUserIdleSeconds
+        self.guardrails = guardrails
         self.now = now
         self.calendar = calendar
+    }
+
+    /// Captures a live host protection snapshot including macOS thermal state and interactive user idle time.
+    static func live(
+        isManuallyPaused: Bool = false,
+        settings: AppSettings = .default,
+        powerState: PowerState? = PowerSourceMonitor.readCurrentState(),
+        availableDiskBytes: Int64? = nil,
+        currentResourceUsage: RunnerResourceUsage = .zero,
+        guardrails: HostGuardrailPolicy = .default,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> HostProtectionSnapshot {
+        HostProtectionSnapshot(
+            isManuallyPaused: isManuallyPaused,
+            settings: settings,
+            powerState: powerState,
+            availableDiskBytes: availableDiskBytes,
+            currentResourceUsage: currentResourceUsage,
+            thermalState: HostGuardrailProbe.currentThermalLevel(),
+            interactiveUserIdleSeconds: HostGuardrailProbe.secondsSinceLastUserInput(),
+            guardrails: guardrails,
+            now: now,
+            calendar: calendar
+        )
     }
 
     /// Evaluates all host protection guards and returns every active reason why new
@@ -59,6 +93,14 @@ struct HostProtectionSnapshot: Sendable, Equatable {
             reasons.append(.resourceAlertActive)
         }
 
+        if thermalState >= guardrails.pauseOnThermalLevel {
+            reasons.append(.thermalPressure)
+        }
+
+        if guardrails.isInteractiveUserActive(idleSeconds: interactiveUserIdleSeconds) {
+            reasons.append(.hostUserActive)
+        }
+
         return reasons
     }
 }
@@ -70,6 +112,10 @@ enum LeaseRejectionReason: String, Codable, Sendable, Equatable, CaseIterable {
     case quietHours = "quiet-hours"
     case diskPressure = "disk-pressure"
     case resourceAlertActive = "resource-alert-active"
+    case thermalPressure = "thermal-pressure"
+    case hostUserActive = "host-user-active"
+    case hostHeadroomExceeded = "host-headroom-exceeded"
+    case diskQuotaExceeded = "disk-quota-exceeded"
     case noAvailableVMSlots = "no-available-vm-slots"
     case invalidSecurityPolicy = "invalid-security-policy"
     case invalidQuota = "invalid-quota"
@@ -275,7 +321,8 @@ struct LeaseReceipt: Codable, Sendable, Equatable {
     }
 }
 
-/// Transport-agnostic JSON status contract for external compute-network adapters.
+/// Transport-agnostic JSON status contract for external compute-network adapters
+/// and Ditto enrollment/heartbeat admission checks.
 struct ComputeNodeStatus: Codable, Sendable, Equatable {
     var schemaVersion: Int
     var timestamp: Date
@@ -286,8 +333,9 @@ struct ComputeNodeStatus: Codable, Sendable, Equatable {
     var activeLeases: [ComputeLease]
     var vmSlots: VMSlotSummary
     var capabilities: HostCapabilities
+    var hostSecurityPosture: HostSecurityPosture?
 
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
 }
 
 /// Manages compute leases on top of `MacOSVMManager`, enforcing `mac-runner` host
@@ -313,6 +361,7 @@ actor LeaseManager {
     private var expectedTeamID: String?
     private var requireEgressTunnelForTier2: Bool
     private var allowUnverifiedLocalDev: Bool
+    private var guardrails: HostGuardrailPolicy
 
     init(
         vmManager: MacOSVMManager,
@@ -322,6 +371,7 @@ actor LeaseManager {
         expectedTeamID: String? = nil,
         requireEgressTunnelForTier2: Bool = false,
         allowUnverifiedLocalDev: Bool = false,
+        guardrails: HostGuardrailPolicy = .default,
         antiTamper: any AntiTamperChecking = AntiTamperGuard(),
         postureProvider: (@Sendable () -> HostSecurityPosture)? = nil,
         initialProtection: HostProtectionSnapshot = HostProtectionSnapshot(),
@@ -334,9 +384,12 @@ actor LeaseManager {
         self.expectedTeamID = expectedTeamID
         self.requireEgressTunnelForTier2 = requireEgressTunnelForTier2
         self.allowUnverifiedLocalDev = allowUnverifiedLocalDev
+        self.guardrails = guardrails
         self.antiTamper = antiTamper
         self.postureProvider = postureProvider
-        self.lastProtectionSnapshot = initialProtection
+        var snap = initialProtection
+        snap.guardrails = guardrails
+        self.lastProtectionSnapshot = snap
         self.diskCleanupHandler = diskCleanupHandler
 
         if securityTier >= .tier2Confidential && !allowUnverifiedLocalDev {
@@ -348,6 +401,11 @@ actor LeaseManager {
 
     func updateProtectionSnapshot(_ snapshot: HostProtectionSnapshot) {
         lastProtectionSnapshot = snapshot
+    }
+
+    func updateGuardrails(_ policy: HostGuardrailPolicy) {
+        guardrails = policy
+        lastProtectionSnapshot.guardrails = policy
     }
 
     func setOperatingMode(_ mode: NodeOperatingMode) {
@@ -412,9 +470,28 @@ actor LeaseManager {
         }
 
         do {
-            try request.vmProfile.quota.validate()
+            try request.vmProfile.quota.validate(
+                hostPhysicalCPUs: vmManager.hostPhysicalCPUs,
+                hostMemoryBytes: vmManager.hostMemoryBytes
+            )
         } catch {
             reasons.append(.invalidQuota)
+        }
+
+        // Enforce Gate 3 owner CPU/RAM headroom & per-VM APFS disk cap.
+        let activeResources = await vmManager.activeAllocatedResources()
+        do {
+            try snapshot.guardrails.validateAllocation(
+                request.vmProfile.quota,
+                hostPhysicalCPUs: vmManager.hostPhysicalCPUs,
+                hostMemoryBytes: vmManager.hostMemoryBytes,
+                currentlyAllocatedVCPUs: activeResources.vcpus,
+                currentlyAllocatedMemoryBytes: activeResources.memoryBytes
+            )
+        } catch MacOSVMError.diskQuotaExceeded {
+            reasons.append(.diskQuotaExceeded)
+        } catch {
+            reasons.append(.hostHeadroomExceeded)
         }
 
         return reasons.isEmpty ? .admitted : .rejected(reasons: reasons)
@@ -667,14 +744,22 @@ actor LeaseManager {
         }
 
         let reasons = snapshot.activeProtectionReasons()
-        guard !reasons.isEmpty else { return [] }
+        var receipts: [LeaseReceipt] = []
+
+        // Always enforce per-VM APFS disk quota caps on active leases, even when other host signals are nominal.
+        let quotaReceipts = try await enforceActiveDiskQuotas(
+            maxDiskBytesOverride: snapshot.guardrails.maxDiskBytesPerVM,
+            at: snapshot.now
+        )
+        receipts.append(contentsOf: quotaReceipts)
+
+        guard !reasons.isEmpty else { return receipts }
 
         if reasons.contains(.diskPressure), let diskCleanupHandler {
             await diskCleanupHandler()
         }
 
         let reasonText = reasons.map(\.rawValue).joined(separator: ",")
-        var receipts: [LeaseReceipt] = []
 
         let targetIDs = leases.values
             .filter { lease in
@@ -708,6 +793,37 @@ actor LeaseManager {
         }
 
         return receipts
+    }
+
+    /// Inspects every active/draining lease's ephemeral APFS workspace size and immediately
+    /// terminates and wipes any lease exceeding its per-VM disk cap.
+    @discardableResult
+    func enforceActiveDiskQuotas(
+        maxDiskBytesOverride: UInt64? = nil,
+        at timestamp: Date = Date()
+    ) async throws -> [LeaseReceipt] {
+        let capOverride = maxDiskBytesOverride ?? guardrails.maxDiskBytesPerVM
+        let liveLeases = leases.values.filter { $0.status == .active || $0.status == .draining }
+        var evictedReceipts: [LeaseReceipt] = []
+
+        for lease in liveLeases {
+            guard let vmID = lease.vmID,
+                  let vm = await vmManager.vm(id: vmID) else {
+                continue
+            }
+            let effectiveLimit = min(vm.profile.quota.diskBytes, capOverride)
+            let usedBytes = await vmManager.workspaceDiskUsageBytes(for: vmID)
+            if usedBytes > effectiveLimit {
+                let (_, receipt) = try await terminateLease(
+                    leaseID: lease.leaseID,
+                    reason: "\(LeaseRejectionReason.diskQuotaExceeded.rawValue):used=\(usedBytes),limit=\(effectiveLimit)",
+                    completedNormally: false,
+                    at: timestamp
+                )
+                evictedReceipts.append(receipt)
+            }
+        }
+        return evictedReceipts
     }
 
     /// Completes or terminates a lease, tearing down and wiping its ephemeral VM.
@@ -804,6 +920,13 @@ actor LeaseManager {
             configuredMaxVMSlots: slots.maxSlots,
             operatingMode: operatingMode
         )
+        let posture = postureProvider?() ?? HostSecurityVerifier.collectPosture(
+            attestationService: attestationService,
+            antiTamper: antiTamper,
+            enforceDenyAttach: false,
+            vmLockdownCompliant: true,
+            expectedTeamID: expectedTeamID
+        )
 
         return ComputeNodeStatus(
             schemaVersion: ComputeNodeStatus.currentSchemaVersion,
@@ -814,7 +937,8 @@ actor LeaseManager {
             blockedReasons: blocked,
             activeLeases: activeLeases(),
             vmSlots: slots,
-            capabilities: capabilities
+            capabilities: capabilities,
+            hostSecurityPosture: posture
         )
     }
 }

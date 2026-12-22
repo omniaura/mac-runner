@@ -17,6 +17,15 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
     var attachesUSBControllers: Bool
     var attachesMemoryBalloon: Bool
     var attachesNetworkInterface: Bool
+    var networkAttachment: VMNetworkAttachmentKind
+
+    var usesUserspaceNetworkBridge: Bool {
+        networkAttachment == .userspaceFileHandle
+    }
+
+    var usesHostNAT: Bool {
+        networkAttachment == .hostNAT
+    }
 
     var isTier2LockedDown: Bool {
         !attachesHostDirectorySharing &&
@@ -26,11 +35,13 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
             !attachesHIDInput &&
             !attachesAudioOrCamera &&
             !attachesUSBControllers &&
-            !attachesMemoryBalloon
+            !attachesMemoryBalloon &&
+            !usesHostNAT
     }
 
     static func plan(for profile: VMProfile) -> VMDeviceLockdownPlan {
         let allowDisplay = profile.enableParavirtualizedGPU && profile.securityPolicy.allowHostFramebufferCapture
+        let netAttachment = profile.securityPolicy.networkPolicy.attachmentKind
         return VMDeviceLockdownPlan(
             attachesHostDirectorySharing: false, // Never attached in multi-tenant VMs
             attachesClipboardConsole: false,     // Zero VZSpiceAgent / console devices
@@ -40,7 +51,8 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
             attachesAudioOrCamera: false,
             attachesUSBControllers: false,
             attachesMemoryBalloon: false,
-            attachesNetworkInterface: profile.securityPolicy.networkPolicy.mode != .none
+            attachesNetworkInterface: netAttachment != .none,
+            networkAttachment: netAttachment
         )
     }
 }
@@ -75,18 +87,21 @@ private final class VZMachineHandle: @unchecked Sendable {
     let startedAt: Date
     let allocatedMemoryBytes: UInt64
     let diskPath: String
+    let networkBridge: UserspaceNetworkBridge?
 
     init(
         machine: VZVirtualMachine,
         queue: DispatchQueue,
         allocatedMemoryBytes: UInt64,
-        diskPath: String
+        diskPath: String,
+        networkBridge: UserspaceNetworkBridge? = nil
     ) {
         self.machine = machine
         self.queue = queue
         self.startedAt = Date()
         self.allocatedMemoryBytes = allocatedMemoryBytes
         self.diskPath = diskPath
+        self.networkBridge = networkBridge
     }
 }
 
@@ -94,13 +109,31 @@ private final class VZMachineHandle: @unchecked Sendable {
 ///
 /// Enforces:
 /// - Zero host folder mounts (`directorySharingDevices = []`)
+/// - Zero host `vmnet` NAT (`VZNATNetworkDeviceAttachment` unconditionally rejected)
+/// - Userspace `VZFileHandleNetworkDeviceAttachment` over `socketpair` + mandatory Ditto Egress Relay
 /// - Capped vCPU and RAM quotas
 /// - Paravirtualized Metal GPU (`VZMacGraphicsDeviceConfiguration`) for macOS 14+ guests
 /// - Ephemeral APFS-cloned disk attachment
 /// - Clean graceful stop (`requestStopMachine`) with timeout fallback to force-stop (`stop`)
 actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
+    typealias EgressRelayFactory = @Sendable (EgressTunnelConfig) throws -> any EgressRelayTransport
+
     nonisolated let driverName = "Virtualization.framework"
+    private let relayFactory: EgressRelayFactory
     private var handles: [UUID: VZMachineHandle] = [:]
+
+    init(
+        relayFactory: @escaping EgressRelayFactory = { tunnel in
+            guard let endpoint = tunnel.endpoint, !endpoint.isEmpty else {
+                throw EgressRelayError.relayUnconfigured
+            }
+            let client = DittoEgressRelayClient(endpoint: endpoint)
+            try client.connect()
+            return client
+        }
+    ) {
+        self.relayFactory = relayFactory
+    }
 
     nonisolated func checkHostSupport() throws {
         guard VZVirtualMachine.isSupported else {
@@ -111,8 +144,14 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
     func startVM(_ instance: VMInstance) async throws {
         try instance.profile.validate()
 
-        let configuration = try buildConfiguration(for: instance)
-        try configuration.validate()
+        let (configuration, networkBridge) = try buildConfiguration(for: instance)
+        do {
+            try configuration.validate()
+            try networkBridge?.start()
+        } catch {
+            networkBridge?.stop()
+            throw error
+        }
 
         let vmQueue = DispatchQueue(label: "com.mac-runner.vz.\(instance.id.uuidString)")
         let machine = VZVirtualMachine(configuration: configuration, queue: vmQueue)
@@ -120,20 +159,26 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
             machine: machine,
             queue: vmQueue,
             allocatedMemoryBytes: instance.profile.quota.memoryBytes,
-            diskPath: instance.ephemeralDiskPath
+            diskPath: instance.ephemeralDiskPath,
+            networkBridge: networkBridge
         )
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            handle.queue.async {
-                handle.machine.start { result in
-                    switch result {
-                    case .success:
-                        continuation.resume()
-                    case .failure(let error):
-                        continuation.resume(throwing: MacOSVMError.driverError(error.localizedDescription))
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                handle.queue.async {
+                    handle.machine.start { result in
+                        switch result {
+                        case .success:
+                            continuation.resume()
+                        case .failure(let error):
+                            continuation.resume(throwing: MacOSVMError.driverError(error.localizedDescription))
+                        }
                     }
                 }
             }
+        } catch {
+            networkBridge?.stop()
+            throw error
         }
 
         handles[instance.id] = handle
@@ -167,6 +212,7 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
                         }
                     }
                     if stopped {
+                        handle.networkBridge?.stop()
                         handles.removeValue(forKey: id)
                         return
                     }
@@ -191,6 +237,7 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
                 }
             }
         }
+        handle.networkBridge?.stop()
         handles.removeValue(forKey: id)
     }
 
@@ -215,7 +262,9 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
     }
 
     /// Builds a hardened `VZVirtualMachineConfiguration` for a macOS 14+ guest.
-    private func buildConfiguration(for instance: VMInstance) throws -> VZVirtualMachineConfiguration {
+    private func buildConfiguration(
+        for instance: VMInstance
+    ) throws -> (VZVirtualMachineConfiguration, UserspaceNetworkBridge?) {
         let profile = instance.profile
         let config = VZVirtualMachineConfiguration()
 
@@ -290,13 +339,43 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         let diskAttachment = try VZDiskImageStorageDeviceAttachment(url: diskURL, readOnly: false)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
 
-        // Network isolation (air-gapped omits NIC entirely; isolated/egressTunnel attaches NAT paired with pf rules)
-        if devicePlan.attachesNetworkInterface {
-            let networkDevice = VZVirtioNetworkDeviceConfiguration()
-            networkDevice.attachment = VZNATNetworkDeviceAttachment()
-            config.networkDevices = [networkDevice]
-        } else {
+        // Zero-LAN, zero-home-IP network isolation:
+        // - `.none`: air-gapped (zero NICs)
+        // - `.userspaceFileHandle`: VZFileHandleNetworkDeviceAttachment over AF_UNIX SOCK_DGRAM socketpair
+        //   routed strictly through Ditto Egress Relay (fail-closed, zero root pfctl)
+        // - `.hostNAT`: unconditionally rejected (NEVER fall back to VZNATNetworkDeviceAttachment!)
+        var networkBridge: UserspaceNetworkBridge?
+        switch devicePlan.networkAttachment {
+        case .none:
             config.networkDevices = []
+        case .hostNAT:
+            throw MacOSVMError.securityPolicyViolation(
+                "VZNATNetworkDeviceAttachment is unconditionally forbidden in multi-tenant & Tier 2 VMs; use egress-tunnel (VZFileHandleNetworkDeviceAttachment) or none"
+            )
+        case .userspaceFileHandle:
+            try profile.securityPolicy.networkPolicy.egressPolicy.validateForCurrentRuntime()
+            guard let tunnel = profile.securityPolicy.networkPolicy.egressTunnel else {
+                throw MacOSVMError.networkIsolationFailed(
+                    "egress-tunnel mode requires a configured Ditto Egress Relay (fail-closed; no host NAT fallback)"
+                )
+            }
+            let relayTransport = try relayFactory(tunnel)
+            guard relayTransport.isConnected else {
+                throw MacOSVMError.networkIsolationFailed(
+                    "Ditto Egress Relay '\(relayTransport.endpoint)' is offline (fail-closed; refusing host NAT fallback)"
+                )
+            }
+            let bridge = try UserspaceNetworkBridge(
+                config: UserspaceNetworkBridgeConfig.from(
+                    tunnelConfig: tunnel,
+                    egressPolicy: profile.securityPolicy.networkPolicy.egressPolicy
+                ),
+                relay: relayTransport
+            )
+            let networkDevice = VZVirtioNetworkDeviceConfiguration()
+            networkDevice.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: bridge.guestFileHandle)
+            config.networkDevices = [networkDevice]
+            networkBridge = bridge
         }
 
         // Entropy device
@@ -312,7 +391,7 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         config.serialPorts = []
         config.socketDevices = []
 
-        return config
+        return (config, networkBridge)
     }
 
     private static func isRegularNonSymlinkFileInside(_ filePath: String, workspace: String) -> Bool {

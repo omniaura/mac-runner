@@ -120,6 +120,10 @@ enum CLIHandler {
             await handleAttest(args: Array(args.dropFirst()))
         case "security-check":
             await handleSecurityCheck(args: Array(args.dropFirst()))
+        case "sandbox-profile":
+            await handleSandboxProfile(args: Array(args.dropFirst()))
+        case "install-daemon":
+            await handleInstallDaemon(args: Array(args.dropFirst()))
         case "probe":
             await handleProbe(args: Array(args.dropFirst()))
         case "sidecar":
@@ -160,6 +164,8 @@ enum CLIHandler {
           vm <subcommand>   Manage isolated ephemeral macOS VMs (list|create|start|stop|destroy|status)
           attest            Generate a signed Apple Silicon hardware attestation (--challenge, --tier, --json)
           security-check    Audit host SIP/SSV/Boot/Hardened-Runtime/MDM Tier 2 readiness (--tier, --json)
+          sandbox-profile   Generate strict macOS Seatbelt (.sb) containment profile for VM workers
+          install-daemon    Generate _dittocompute unprivileged LaunchDaemon plist, profile & setup script
           probe             Inspect Apple Silicon capabilities & run micro-benchmarks (--json)
           sidecar           Run loopback-only (127.0.0.1) authenticated JSON daemon for Ditto Desktop
           uninstall         Remove all runners and every file Mac Runner created
@@ -1128,11 +1134,12 @@ enum CLIHandler {
                     )
                     networkPolicy = VMNetworkPolicy(mode: opts.networkMode ?? .egressTunnel, egressTunnel: tunnel)
                 } else if let explicitMode = opts.networkMode {
-                    networkPolicy = VMNetworkPolicy(mode: explicitMode, egressTunnel: nil)
+                    let tunnel = explicitMode == .egressTunnel ? EgressTunnelConfig.defaultDittoRelay : nil
+                    networkPolicy = VMNetworkPolicy(mode: explicitMode, egressTunnel: tunnel)
                 } else if let savedCompute {
                     networkPolicy = try savedCompute.effectiveNetworkPolicy()
                 } else {
-                    networkPolicy = .isolatedDefault
+                    networkPolicy = .egressTunnelDefault
                 }
 
                 let gib: UInt64 = 1_073_741_824
@@ -1353,6 +1360,7 @@ enum CLIHandler {
             print("  Anti-Tamper (P_TRACED): \(posture.debuggerAttached ? "DEBUGGER ATTACHED" : "clean")")
             print("  Secure Enclave: available=\(posture.secureEnclaveAvailable), keyBacked=\(posture.secureEnclaveKeyBacked)")
             print("  MDM / ADE: enrolled=\(posture.mdm.isEnrolled), adeSupervised=\(posture.mdm.isADESupervised), certChainValid=\(posture.mdm.attestationCertificateChainValid)")
+            print("  Self-Hostable Isolation: userspaceNet=\(posture.userspaceNetworkIsolated), egressRelay=\(posture.egressRelayEnforced) (\(posture.egressPolicy.rawValue)), unprivilegedUser=\(posture.unprivilegedWorkerUser), seatbeltSandbox=\(posture.seatbeltSandboxActive), publicPoolReady=\(posture.publicPoolIsolationReady)")
             if !reasons.isEmpty {
                 print("  Blocking reasons:")
                 for reason in reasons {
@@ -1362,6 +1370,98 @@ enum CLIHandler {
         }
 
         if !satisfied {
+            exitCode = 1
+        }
+    }
+
+    @MainActor
+    private static func handleSandboxProfile(args: [String]) async {
+        if args.contains("--help") || args.contains("-h") {
+            print(SandboxProfileCommand.usage)
+            return
+        }
+        let command: SandboxProfileCommand
+        switch SandboxProfileCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            writeStderr("Error: \(error.text)\n\(SandboxProfileCommand.usage)\n")
+            exitCode = 1
+            return
+        }
+
+        do {
+            let profile = try WorkerSandbox.generateSeatbeltProfile(config: command.toSandboxConfig())
+            if let outputPath = command.outputPath {
+                let url = URL(fileURLWithPath: outputPath)
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try profile.write(to: url, atomically: true, encoding: .utf8)
+                print("Wrote Seatbelt sandbox profile to \(outputPath)")
+            } else {
+                print(profile, terminator: "")
+            }
+        } catch {
+            writeStderr("Error: \(error.localizedDescription)\n")
+            exitCode = 1
+        }
+    }
+
+    @MainActor
+    private static func handleInstallDaemon(args: [String]) async {
+        if args.contains("--help") || args.contains("-h") {
+            print(InstallDaemonCommand.usage)
+            return
+        }
+        let command: InstallDaemonCommand
+        switch InstallDaemonCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            writeStderr("Error: \(error.text)\n\(InstallDaemonCommand.usage)\n")
+            exitCode = 1
+            return
+        }
+
+        do {
+            let bundle = try WorkerSandbox.generateDaemonBundle(
+                config: command.toSandboxConfig(),
+                daemonLabel: command.daemonLabel
+            )
+            if let outputDir = command.outputDir {
+                let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+                try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                let sbURL = dirURL.appendingPathComponent("worker.sb")
+                let plistURL = dirURL.appendingPathComponent("\(bundle.daemonLabel).plist")
+                let scriptURL = dirURL.appendingPathComponent("install-\(bundle.serviceUser).sh")
+                try bundle.seatbeltProfile.write(to: sbURL, atomically: true, encoding: .utf8)
+                try bundle.launchDaemonPlist.write(to: plistURL, atomically: true, encoding: .utf8)
+                try bundle.setupScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+                _ = Darwin.chmod(scriptURL.path, 0o755)
+                if !command.json {
+                    print("Generated daemon bundle in \(outputDir):")
+                    print("  Seatbelt profile:   \(sbURL.path)")
+                    print("  LaunchDaemon plist: \(plistURL.path)")
+                    print("  Setup script:       \(scriptURL.path)")
+                }
+            }
+            if command.json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(bundle)
+                print(String(decoding: data, as: UTF8.self))
+            } else if command.outputDir == nil {
+                print("# === Seatbelt Profile (\(bundle.seatbeltProfilePath)) ===")
+                print(bundle.seatbeltProfile)
+                print("# === LaunchDaemon Plist (\(bundle.launchDaemonPlistPath)) ===")
+                print(bundle.launchDaemonPlist)
+                print("# === Service User Setup Script (run as root) ===")
+                print(bundle.setupScript)
+            }
+        } catch {
+            writeStderr("Error: \(error.localizedDescription)\n")
             exitCode = 1
         }
     }
@@ -1498,6 +1598,64 @@ enum CLIHandler {
             exitCode = 1
             return
         }
+        if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
+            do {
+                let profilePath: String
+                var tempProfileURL: URL?
+                if let explicitPath = command.sandboxProfilePath {
+                    profilePath = explicitPath
+                } else {
+                    let config = WorkerSandboxConfig(
+                        leaseDataRoot: command.leaseDataRoot,
+                        workerBinaryPath: CommandLine.arguments.first,
+                        allowLoopbackIPC: true
+                    )
+                    let profile = try WorkerSandbox.generateSeatbeltProfile(config: config)
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("mac-runner-sidecar-\(UUID().uuidString).sb")
+                    try profile.write(to: tmp, atomically: true, encoding: .utf8)
+                    _ = Darwin.chmod(tmp.path, 0o600)
+                    tempProfileURL = tmp
+                    profilePath = tmp.path
+                }
+                defer {
+                    if let tempProfileURL {
+                        try? FileManager.default.removeItem(at: tempProfileURL)
+                    }
+                }
+                guard let executablePath = CommandLine.arguments.first else {
+                    writeStderr("Error: could not resolve mac-runner executable path for --sandbox launch\n")
+                    exitCode = 1
+                    return
+                }
+                // Filter out --sandbox / --sandbox-profile before re-executing inside Seatbelt
+                // while preserving SIDECAR_TOKEN in the child environment only.
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: WorkerSandbox.sandboxExecPath)
+                var childArgs = ["-f", profilePath, executablePath, "sidecar"]
+                var idx = 0
+                while idx < args.count {
+                    if args[idx] == "--sandbox" {
+                        idx += 1
+                    } else if args[idx] == "--sandbox-profile" {
+                        idx += 2
+                    } else {
+                        childArgs.append(args[idx])
+                        idx += 1
+                    }
+                }
+                process.arguments = childArgs
+                try process.run()
+                process.waitUntilExit()
+                exitCode = process.terminationStatus
+                return
+            } catch {
+                writeStderr("Error launching sandboxed sidecar: \(error.localizedDescription)\n")
+                exitCode = 1
+                return
+            }
+        }
+
         // Scrub SIDECAR_TOKEN from the process environment immediately after reading it
         // so spawned child subprocesses cannot inherit the bearer secret.
         _ = unsetenv("SIDECAR_TOKEN")

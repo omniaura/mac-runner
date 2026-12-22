@@ -332,6 +332,7 @@ struct ComputeSettings: Codable, Sendable, Equatable {
     var maxVMSlots: Int?
     var networkMode: VMNetworkMode?
     var egressTunnel: EgressTunnelConfig?
+    var egressPolicy: EgressPolicy?
 
     var effectiveOperatingMode: NodeOperatingMode {
         operatingMode ?? .dedicated
@@ -344,14 +345,22 @@ struct ComputeSettings: Codable, Sendable, Equatable {
 
     func effectiveNetworkPolicy() throws -> VMNetworkPolicy {
         let mode: VMNetworkMode
+        let effectiveTunnel: EgressTunnelConfig?
         if let networkMode {
             mode = networkMode
-        } else if egressTunnel != nil {
+            effectiveTunnel = networkMode == .egressTunnel ? (egressTunnel ?? .defaultDittoRelay) : egressTunnel
+        } else if let egressTunnel {
             mode = .egressTunnel
+            effectiveTunnel = egressTunnel
         } else {
-            mode = .isolated
+            mode = .egressTunnel
+            effectiveTunnel = .defaultDittoRelay
         }
-        let policy = VMNetworkPolicy(mode: mode, egressTunnel: egressTunnel)
+        let policy = VMNetworkPolicy(
+            mode: mode,
+            egressTunnel: effectiveTunnel,
+            egressPolicy: egressPolicy ?? .dittoRelay
+        )
         try policy.validate()
         return policy
     }
