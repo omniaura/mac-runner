@@ -755,17 +755,17 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             switch state {
             case .ready:
                 if !closed && !connectFinished {
+                    connectErrorMessage = nil
                     connectFinished = true
                     shouldStartPump = true
                 }
                 condition.broadcast()
             case .waiting(let err):
+                // Waiting is transient (e.g. brief path/DNS wait) and can recover to .ready;
+                // retain the latest error for diagnostics if the connect timeout expires,
+                // without marking the connection closed or terminally failed.
                 if !connectFinished {
-                    connectErrorMessage = "TLS connection failed: \(err.localizedDescription)"
-                    connectFinished = true
-                    closed = true
-                    eof = true
-                    condition.broadcast()
+                    connectErrorMessage = "TLS connection waiting: \(err.localizedDescription)"
                 }
             case .failed(let err):
                 if !connectFinished {

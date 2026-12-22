@@ -1873,6 +1873,27 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertEqual(exitStatus, 128 + SIGTERM)
     }
 
+    func testWaitAndReapChildDetachesForwarderBeforeReapingPID() throws {
+        let forwarder = CLIHandler.ChildSignalForwarder()
+        let childPID = try CLIHandler.spawnSandboxedChild(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "exit 7"],
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+        forwarder.attachChild(pid: childPID)
+
+        var pidStillReservedBeforeReap = false
+        let code = CLIHandler.waitAndReapChild(pid: childPID) {
+            // Because waitid(..., WNOWAIT) has not reaped the zombie yet, the PID is still
+            // reserved in the process table (kill(pid, 0) == 0) while we detach the forwarder.
+            pidStillReservedBeforeReap = (Darwin.kill(childPID, 0) == 0)
+            _ = forwarder.detachChild()
+        }
+
+        XCTAssertTrue(pidStillReservedBeforeReap, "Child PID must stay reserved (unreaped) until signal forwarder detaches")
+        XCTAssertEqual(code, 7, "waitAndReapChild must return the child's exit status after reaping")
+    }
+
     @MainActor
     func testHandleWorkerScrubsAPITokenWhenSandboxSetupFails() async {
         let leaseRoot = tempDir.appendingPathComponent("scrub-fail-leases", isDirectory: true)

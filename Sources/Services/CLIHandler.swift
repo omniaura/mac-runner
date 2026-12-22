@@ -1788,8 +1788,6 @@ enum CLIHandler {
 
                 // Filter out --sandbox / --sandbox-profile before re-executing inside Seatbelt
                 // while preserving DITTO_API_TOKEN strictly in the child environment.
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: WorkerSandbox.sandboxExecPath)
                 var childArgs = ["-f", profilePath, executablePath, "worker"]
                 var idx = 0
                 while idx < args.count {
@@ -1802,25 +1800,14 @@ enum CLIHandler {
                         idx += 1
                     }
                 }
-                process.arguments = childArgs
 
                 // Install SIGINT/SIGTERM forwarding BEFORE spawning the child so a signal arriving
                 // during launch cannot kill the launcher and orphan the sandboxed worker.
                 // Installed via a nonisolated helper so Swift 6 @MainActor isolation checks
                 // never trap (SIGTRAP) when the DispatchSource fires on a background queue.
-                // Delivery routes through Foundation.Process.interrupt()/terminate() and is
-                // detached via terminationHandler + lock synchronization so signals are never
-                // sent to a reaped or reused child PID.
-                let signalForwarder = ChildSignalForwarder(deliverSignal: { _, sig in
-                    if sig == SIGINT {
-                        process.interrupt()
-                    } else {
-                        process.terminate()
-                    }
-                })
-                process.terminationHandler = { _ in
-                    _ = signalForwarder.detachChild()
-                }
+                // We spawn via posix_spawn and wait with WNOWAIT so the child PID stays reserved
+                // until signalForwarder is detached and cancelled before waitpid() reaps it.
+                let signalForwarder = ChildSignalForwarder()
                 let childSignalSources = Self.installChildForwardingSignalSources(forwarder: signalForwarder)
                 var signalSourcesCancelled = false
                 let cleanupSignals: () -> [Int32] = {
@@ -1835,8 +1822,13 @@ enum CLIHandler {
                     _ = cleanupSignals()
                 }
 
+                let childPID: pid_t
                 do {
-                    try process.run()
+                    childPID = try Self.spawnSandboxedChild(
+                        executablePath: WorkerSandbox.sandboxExecPath,
+                        arguments: childArgs,
+                        environment: ProcessInfo.processInfo.environment
+                    )
                 } catch {
                     let bufferedSignals = cleanupSignals()
                     if let interruptedSig = bufferedSignals.first {
@@ -1848,11 +1840,11 @@ enum CLIHandler {
                 // Scrub DITTO_API_TOKEN from the long-lived launcher immediately after the
                 // child inherits it so parent process inspection/core dumps cannot expose it.
                 _ = unsetenv("DITTO_API_TOKEN")
-                signalForwarder.attachChild(pid: process.processIdentifier)
+                signalForwarder.attachChild(pid: childPID)
 
-                process.waitUntilExit()
-                _ = cleanupSignals()
-                exitCode = process.terminationStatus
+                exitCode = Self.waitAndReapChild(pid: childPID) {
+                    _ = cleanupSignals()
+                }
                 return
             } catch {
                 writeStderr("Error launching sandboxed worker: \(error.localizedDescription)\n")
@@ -1940,6 +1932,80 @@ enum CLIHandler {
             pendingSignals.removeAll()
             return buffered
         }
+    }
+
+    /// Spawns a sandboxed child process via `posix_spawn`, resetting `SIGINT`/`SIGTERM`
+    /// to `SIG_DFL` in the child and scrubbing temporary environment buffers before returning.
+    nonisolated static func spawnSandboxedChild(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]
+    ) throws -> pid_t {
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
+        }
+        defer { _ = posix_spawnattr_destroy(&attr) }
+
+        var defaultSigSet = sigset_t()
+        sigemptyset(&defaultSigSet)
+        sigaddset(&defaultSigSet, SIGINT)
+        sigaddset(&defaultSigSet, SIGTERM)
+        _ = posix_spawnattr_setsigdefault(&attr, &defaultSigSet)
+        _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+
+        let argvStrings = [executablePath] + arguments
+        let envStrings = environment.map { "\($0.key)=\($0.value)" }
+        let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for ptr in cArgv {
+                free(ptr)
+            }
+            for ptr in cEnvp {
+                if let ptr {
+                    let len = strlen(ptr)
+                    _ = memset_s(ptr, len, 0, len)
+                    free(ptr)
+                }
+            }
+        }
+
+        var childPID: pid_t = 0
+        let spawnErr = posix_spawn(&childPID, executablePath, nil, &attr, cArgv, cEnvp)
+        guard spawnErr == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: spawnErr) ?? .EIO)
+        }
+        return childPID
+    }
+
+    /// Waits for `pid` to exit WITHOUT reaping it (`WNOWAIT`) so the OS cannot reuse `pid`
+    /// while signal forwarding is active, invokes `beforeReap()` to detach signal forwarding
+    /// under lock and cancel signal sources, and only then calls `waitpid()` to reap the child.
+    nonisolated static func waitAndReapChild(
+        pid: pid_t,
+        beforeReap: () -> Void
+    ) -> Int32 {
+        var info = siginfo_t()
+        while true {
+            let res = Darwin.waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT)
+            if res == 0 { break }
+            if errno == EINTR { continue }
+            break
+        }
+
+        beforeReap()
+
+        var status: Int32 = 0
+        while Darwin.waitpid(pid, &status, 0) < 0 {
+            if errno == EINTR { continue }
+            return 1
+        }
+        let signalBits = status & 0x7F
+        if signalBits == 0 {
+            return (status >> 8) & 0xFF
+        }
+        return 128 + signalBits
     }
 
     /// Replays a buffered SIGINT/SIGTERM after default signal dispositions have been restored
