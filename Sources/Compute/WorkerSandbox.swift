@@ -545,12 +545,18 @@ enum WorkerSandbox {
     /// Executes a command strictly inside `/usr/bin/sandbox-exec -f <profile>` with a scrubbed
     /// environment and a clean working directory (default `/`, matching `launchd` daemons so
     /// `/Users/...` is never inherited as CWD).
+    ///
+    /// Uses `posix_spawn` + explicit `waitpid` ownership (rather than `Foundation.Process`) so
+    /// the child PID cannot be auto-reaped and recycled before timeout escalation (`SIGTERM` ->
+    /// `SIGKILL`), and streams stdout/stderr incrementally so callers are informed if a descendant
+    /// keeps the pipe open past child exit.
     static func runSandboxed(
         profileContent: String,
         executablePath: String,
         arguments: [String] = [],
         workingDirectory: String = "/",
-        timeoutSeconds: TimeInterval = 10.0
+        timeoutSeconds: TimeInterval = 10.0,
+        eofWaitSeconds: TimeInterval = 2.0
     ) throws -> (exitCode: Int32, output: String) {
         guard FileManager.default.isExecutableFile(atPath: sandboxExecPath) else {
             throw WorkerSandboxError.sandboxExecUnavailable
@@ -569,76 +575,219 @@ enum WorkerSandbox {
         }
         defer { try? FileManager.default.removeItem(at: tempProfileURL) }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: sandboxExecPath)
-        process.arguments = ["-f", tempProfileURL.path, executablePath] + arguments
-        process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        process.environment = [
-            "PATH": "/usr/bin:/bin",
-            "LC_ALL": "C"
-        ]
+        var pipeFDs: [Int32] = [-1, -1]
+        guard Darwin.pipe(&pipeFDs) == 0 else {
+            return (-1, "pipe() failed: errno \(errno)")
+        }
+        _ = Darwin.fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
+        let readFD = pipeFDs[0]
+        let writeFD = pipeFDs[1]
 
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        process.standardInput = FileHandle.nullDevice
+        var fileActions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&fileActions) == 0 else {
+            Darwin.close(readFD)
+            Darwin.close(writeFD)
+            return (-1, "posix_spawn_file_actions_init failed")
+        }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-        do {
-            try process.run()
-        } catch {
-            return (-1, error.localizedDescription)
+        guard posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_adddup2(&fileActions, writeFD, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&fileActions, writeFD, STDERR_FILENO) == 0,
+              posix_spawn_file_actions_addchdir_np(&fileActions, workingDirectory) == 0 else {
+            Darwin.close(readFD)
+            Darwin.close(writeFD)
+            return (-1, "posix_spawn_file_actions setup failed")
         }
 
-        // Close parent's write end immediately so EOF arrives as soon as the child exits,
-        // and drain stdout/stderr concurrently to prevent pipe-buffer deadlock on large output.
-        try? pipe.fileHandleForWriting.close()
-        final class OutputBox: @unchecked Sendable {
+        var spawnAttr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&spawnAttr) == 0 else {
+            Darwin.close(readFD)
+            Darwin.close(writeFD)
+            return (-1, "posix_spawnattr_init failed")
+        }
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+
+        // Close all inherited FDs not referenced by fileActions and place the sandboxed child
+        // in its own process group (pgid == pid) so timeout kills clean up descendants safely.
+        let spawnFlags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)
+        guard posix_spawnattr_setflags(&spawnAttr, spawnFlags) == 0,
+              posix_spawnattr_setpgroup(&spawnAttr, 0) == 0 else {
+            Darwin.close(readFD)
+            Darwin.close(writeFD)
+            return (-1, "posix_spawnattr configuration failed")
+        }
+
+        let argvStrings = [sandboxExecPath, "-f", tempProfileURL.path, executablePath] + arguments
+        let envStrings = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+
+        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        var cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for ptr in cArgv { free(ptr) }
+            for ptr in cEnvp { free(ptr) }
+        }
+
+        var childPID: pid_t = 0
+        let spawnRC = posix_spawn(&childPID, sandboxExecPath, &fileActions, &spawnAttr, &cArgv, &cEnvp)
+        // Parent never writes to the pipe; close writeFD immediately so EOF arrives when child exits.
+        Darwin.close(writeFD)
+
+        guard spawnRC == 0, childPID > 0 else {
+            Darwin.close(readFD)
+            return (-1, "posix_spawn failed: errno \(spawnRC)")
+        }
+
+        final class PipeReaderState: @unchecked Sendable {
             private let lock = NSLock()
             private var data = Data()
-            func store(_ value: Data) {
+            private var cancelRequested = false
+            private var reachedEOF = false
+
+            func append(_ chunk: UnsafeRawBufferPointer) {
                 lock.lock()
-                data = value
+                if let base = chunk.baseAddress, chunk.count > 0 {
+                    data.append(base.assumingMemoryBound(to: UInt8.self), count: chunk.count)
+                }
                 lock.unlock()
             }
-            func load() -> Data {
+
+            func requestCancel() {
+                lock.lock()
+                cancelRequested = true
+                lock.unlock()
+            }
+
+            var isCancelled: Bool {
                 lock.lock()
                 defer { lock.unlock() }
-                return data
+                return cancelRequested
+            }
+
+            func markEOF() {
+                lock.lock()
+                reachedEOF = true
+                lock.unlock()
+            }
+
+            func snapshot() -> (data: Data, reachedEOF: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (data, reachedEOF)
             }
         }
-        let outputBox = OutputBox()
+
+        let readerState = PipeReaderState()
         let readGroup = DispatchGroup()
         readGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            outputBox.store(pipe.fileHandleForReading.readDataToEndOfFile())
-            readGroup.leave()
+            defer {
+                Darwin.close(readFD)
+                readGroup.leave()
+            }
+            var buf = [UInt8](repeating: 0, count: 16_384)
+            while !readerState.isCancelled {
+                var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, 50)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 {
+                    continue
+                }
+                if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 {
+                    let n = Darwin.read(readFD, &buf, buf.count)
+                    if n > 0 {
+                        buf.withUnsafeBytes { raw in
+                            readerState.append(UnsafeRawBufferPointer(rebasing: raw[0..<n]))
+                        }
+                    } else if n == 0 {
+                        readerState.markEOF()
+                        break
+                    } else if errno != EINTR {
+                        break
+                    }
+                } else if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                    break
+                }
+            }
+        }
+
+        var status: Int32 = 0
+        var reaped = false
+
+        func pollChildExit() -> Bool {
+            while true {
+                let w = Darwin.waitpid(childPID, &status, WNOHANG)
+                if w == childPID {
+                    reaped = true
+                    return true
+                }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    reaped = true
+                    return true
+                }
+                return false
+            }
         }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while process.isRunning && Date() < deadline {
+        while !pollChildExit() && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.02)
         }
-        if process.isRunning {
-            process.terminate()
+
+        if !reaped {
+            // Child PID/PGID is exclusively owned and unreaped, so signaling cannot hit a reused PID.
+            _ = Darwin.kill(-childPID, SIGTERM)
+            _ = Darwin.kill(childPID, SIGTERM)
             let killDeadline = Date().addingTimeInterval(1.0)
-            while process.isRunning && Date() < killDeadline {
+            while !pollChildExit() && Date() < killDeadline {
                 Thread.sleep(forTimeInterval: 0.01)
             }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
+            if !reaped {
+                _ = Darwin.kill(-childPID, SIGKILL)
+                _ = Darwin.kill(childPID, SIGKILL)
+                while !reaped {
+                    let w = Darwin.waitpid(childPID, &status, 0)
+                    if w == childPID || (w < 0 && errno != EINTR) {
+                        reaped = true
+                    }
+                }
             }
-            process.waitUntilExit()
-            _ = readGroup.wait(timeout: .now() + 1.0)
+            readerState.requestCancel()
+            _ = readGroup.wait(timeout: .now() + 0.5)
             return (-1, "sandbox-exec timed out after \(timeoutSeconds)s")
         }
 
-        process.waitUntilExit()
-        _ = readGroup.wait(timeout: .now() + 2.0)
+        let waitResult = readGroup.wait(timeout: .now() + eofWaitSeconds)
+        if waitResult == .timedOut {
+            readerState.requestCancel()
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            let partial = String(data: readerState.snapshot().data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = partial.isEmpty
+                ? "sandbox-exec output incomplete: pipe did not reach EOF after child exit"
+                : "sandbox-exec output incomplete: pipe did not reach EOF after child exit; partial output: \(partial)"
+            return (-1, detail)
+        }
 
-        let data = outputBox.load()
-        let output = String(data: data, encoding: .utf8)?
+        let snapshot = readerState.snapshot()
+        let output = String(data: snapshot.data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return (process.terminationStatus, output)
+        if !snapshot.reachedEOF {
+            return (-1, "sandbox-exec output incomplete: pipe read ended before EOF")
+        }
+
+        let exitCode: Int32
+        if (status & 0x7f) == 0 {
+            exitCode = (status >> 8) & 0xff
+        } else {
+            exitCode = 128 + (status & 0x7f)
+        }
+        return (exitCode, output)
     }
 
     // MARK: - Live Runtime Containment Detection

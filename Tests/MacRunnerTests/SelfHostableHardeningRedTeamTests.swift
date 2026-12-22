@@ -1051,12 +1051,161 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         try Data(repeating: 0xEE, count: 128 * 1024).write(to: URL(fileURLWithPath: vmA.workspaceDirectory).appendingPathComponent("bloat.bin"))
         try Data(repeating: 0xEE, count: 128 * 1024).write(to: URL(fileURLWithPath: vmB.workspaceDirectory).appendingPathComponent("bloat.bin"))
 
-        // Force vmA teardown to throw, and verify leaseB is STILL evicted cleanly
+        // Force vmA teardown to throw, and verify leaseB is STILL evicted cleanly AND leaseA failure is surfaced
         await quotaDriver.setFailStop(vmA.id)
         let receipts = try await leaseManager.enforceActiveDiskQuotas(maxDiskBytesOverride: 32 * 1024)
-        XCTAssertEqual(receipts.count, 1)
-        XCTAssertEqual(receipts[0].payload.leaseId, leaseB.leaseID)
-        XCTAssertEqual(receipts[0].payload.status, .terminated)
+        XCTAssertEqual(receipts.count, 2)
+        let receiptByLease = Dictionary(uniqueKeysWithValues: receipts.map { ($0.payload.leaseId, $0) })
+        XCTAssertEqual(receiptByLease[leaseB.leaseID]?.payload.status, .terminated)
+        XCTAssertEqual(receiptByLease[leaseA.leaseID]?.payload.status, .draining)
+        XCTAssertTrue(receiptByLease[leaseA.leaseID]?.payload.terminationReason?.contains("disk-quota-exceeded") == true)
+        XCTAssertTrue(receiptByLease[leaseA.leaseID]?.payload.terminationReason?.contains("teardown-failed") == true)
+    }
+
+    func testRound2ReviewFixesFragmentedRelayFramesFailedGuestWriteAndSandboxDescendantEOF() throws {
+        // 1. DittoEgressRelayClient preserves partial frames arriving across >250ms SO_RCVTIMEO intervals
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        defer { Darwin.close(listenFD) }
+
+        var reuse: Int32 = 1
+        _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = 0
+        bindAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &bindAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindRC, 0)
+        XCTAssertEqual(Darwin.listen(listenFD, 1), 0)
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let getsockRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(listenFD, sa, &boundLen)
+            }
+        }
+        XCTAssertEqual(getsockRC, 0)
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+
+        let frame1 = buildIPv4TCPFrame(dstIP: "198.18.0.10", dstPort: 44444, srcIP: "1.1.1.1", srcPort: 443)
+        let frame2 = buildIPv4TCPFrame(dstIP: "198.18.0.10", dstPort: 55555, srcIP: "8.8.8.8", srcPort: 443)
+
+        @Sendable func encodeFrame(_ payload: Data) -> Data {
+            var header = Data(count: 4)
+            let n = UInt32(payload.count)
+            header[0] = UInt8((n >> 24) & 0xFF)
+            header[1] = UInt8((n >> 16) & 0xFF)
+            header[2] = UInt8((n >> 8) & 0xFF)
+            header[3] = UInt8(n & 0xFF)
+            return header + payload
+        }
+
+        let serverGroup = DispatchGroup()
+        serverGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { serverGroup.leave() }
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { Darwin.close(clientFD) }
+
+            func writeAll(_ bytes: Data) {
+                bytes.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var sent = 0
+                    while sent < raw.count {
+                        let w = Darwin.write(clientFD, base.advanced(by: sent), raw.count - sent)
+                        if w <= 0 { return }
+                        sent += w
+                    }
+                }
+            }
+
+            // Deliver frame1 split across >250ms delays (mid-header and mid-body)
+            let wire1 = encodeFrame(frame1)
+            writeAll(wire1.prefix(2))
+            Thread.sleep(forTimeInterval: 0.35)
+            writeAll(wire1.dropFirst(2).prefix(12))
+            Thread.sleep(forTimeInterval: 0.35)
+            writeAll(wire1.dropFirst(14))
+
+            // Immediately follow with frame2 to confirm the stream stayed framed and connected
+            writeAll(encodeFrame(frame2))
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+
+        let relayClient = DittoEgressRelayClient(endpoint: "127.0.0.1:\(port)")
+        try relayClient.connect(timeoutSeconds: 2)
+        defer { relayClient.disconnect() }
+
+        var received1: Data?
+        for _ in 0..<10 where received1 == nil {
+            received1 = relayClient.receiveFrame()
+        }
+        XCTAssertEqual(received1, frame1, "Mid-frame SO_RCVTIMEO pause must not drop or disconnect the relay")
+        XCTAssertTrue(relayClient.isConnected)
+
+        var received2: Data?
+        for _ in 0..<10 where received2 == nil {
+            received2 = relayClient.receiveFrame()
+        }
+        XCTAssertEqual(received2, frame2)
+        XCTAssertTrue(relayClient.isConnected)
+        _ = serverGroup.wait(timeout: .now() + 2.0)
+
+        // 2. deliverInboundRelayFrame must not increment inboundFrames when the guest socket fails
+        let mockRelay = MockEgressRelayTransport(endpoint: "egress.ditto.network:443", isConnected: true)
+        let bridge = try UserspaceNetworkBridge(
+            config: UserspaceNetworkBridgeConfig(egressPolicy: .dittoRelay),
+            relay: mockRelay
+        )
+        try bridge.start()
+        defer { bridge.stop() }
+
+        try bridge.guestFileHandle.close()
+        let delivered = bridge.deliverInboundRelayFrame(frame1)
+        XCTAssertFalse(delivered, "Delivery must return false when guest socketpair end is closed")
+        XCTAssertEqual(bridge.stats.inboundFrames, 0, "Failed guest write must not increment inboundFrames")
+
+        // 3. runSandboxed reports incomplete output when a descendant holds stdout open past EOF wait,
+        // and enforces timeout cleanly without relying on Foundation.Process PID reuse races
+        if FileManager.default.isExecutableFile(atPath: WorkerSandbox.sandboxExecPath) {
+            let scopedLeaseRoot = tempDir.appendingPathComponent("descendant-eof-leases", isDirectory: true)
+            try FileManager.default.createDirectory(at: scopedLeaseRoot, withIntermediateDirectories: true)
+            let profile = try WorkerSandbox.generateSeatbeltProfile(
+                config: WorkerSandboxConfig(
+                    leaseDataRoot: scopedLeaseRoot.path,
+                    workerBinaryPath: "/bin/sh"
+                )
+            )
+
+            let incomplete = try WorkerSandbox.runSandboxed(
+                profileContent: profile,
+                executablePath: "/bin/sh",
+                arguments: ["-c", "echo partial-ok; (sleep 1.2) &"],
+                timeoutSeconds: 5.0,
+                eofWaitSeconds: 0.35
+            )
+            XCTAssertEqual(incomplete.exitCode, -1, "Descendant holding pipe open must report incomplete output")
+            XCTAssertTrue(incomplete.output.contains("incomplete"), "Got: \(incomplete.output)")
+            XCTAssertTrue(incomplete.output.contains("partial-ok"), "Got: \(incomplete.output)")
+
+            let timedOut = try WorkerSandbox.runSandboxed(
+                profileContent: profile,
+                executablePath: "/bin/sh",
+                arguments: ["-c", "sleep 5"],
+                timeoutSeconds: 0.25,
+                eofWaitSeconds: 0.5
+            )
+            XCTAssertEqual(timedOut.exitCode, -1)
+            XCTAssertTrue(timedOut.output.contains("timed out"), "Got: \(timedOut.output)")
+        }
     }
 
     // MARK: - Helpers

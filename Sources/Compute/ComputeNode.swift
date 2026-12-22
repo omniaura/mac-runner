@@ -867,16 +867,30 @@ actor LeaseManager {
             let effectiveLimit = min(vm.profile.quota.diskBytes, capOverride)
             let usedBytes = await vmManager.workspaceDiskUsageBytes(for: vmID)
             if usedBytes > effectiveLimit {
+                let quotaReason = "\(LeaseRejectionReason.diskQuotaExceeded.rawValue):used=\(usedBytes),limit=\(effectiveLimit)"
                 do {
                     let (_, receipt) = try await terminateLease(
                         leaseID: lease.leaseID,
-                        reason: "\(LeaseRejectionReason.diskQuotaExceeded.rawValue):used=\(usedBytes),limit=\(effectiveLimit)",
+                        reason: quotaReason,
                         completedNormally: false,
                         at: timestamp
                     )
                     evictedReceipts.append(receipt)
                 } catch {
-                    // Continue enforcing disk quotas and host protections for remaining leases.
+                    // Record teardown retry and surface the over-quota failure to callers
+                    // without aborting quota/host-protection enforcement for remaining leases.
+                    pendingCleanupVMIDs[lease.leaseID] = vmID
+                    if var failedLease = leases[lease.leaseID] {
+                        failedLease.status = .draining
+                        if failedLease.drainedAt == nil {
+                            failedLease.drainedAt = timestamp
+                        }
+                        failedLease.terminationReason = "\(quotaReason);teardown-failed=\(error.localizedDescription)"
+                        leases[lease.leaseID] = failedLease
+                        if let receipt = try? signReceipt(for: failedLease, issuedAt: timestamp) {
+                            evictedReceipts.append(receipt)
+                        }
+                    }
                     continue
                 }
             }

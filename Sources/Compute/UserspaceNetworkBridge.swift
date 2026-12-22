@@ -868,7 +868,7 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         defer { current.releaseFD() }
 
         var lenBuf = [UInt8](repeating: 0, count: 4)
-        switch readExact(fd: activeFD, into: &lenBuf, count: 4, allowIdleTimeout: true) {
+        switch readExact(fd: activeFD, connection: current, into: &lenBuf, count: 4, allowIdleTimeout: true) {
         case .success:
             break
         case .idleTimeout:
@@ -884,7 +884,7 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             return nil
         }
         var frameBuf = [UInt8](repeating: 0, count: frameLen)
-        switch readExact(fd: activeFD, into: &frameBuf, count: frameLen, allowIdleTimeout: false) {
+        switch readExact(fd: activeFD, connection: current, into: &frameBuf, count: frameLen, allowIdleTimeout: false) {
         case .success:
             return Data(frameBuf)
         case .idleTimeout, .failed:
@@ -915,11 +915,14 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
 
     private func readExact(
         fd: Int32,
+        connection: RelayConnection,
         into buffer: inout [UInt8],
         count: Int,
-        allowIdleTimeout: Bool
+        allowIdleTimeout: Bool,
+        maxAssemblySeconds: TimeInterval = 10.0
     ) -> ReadOutcome {
         var total = 0
+        var partialDeadline: Date?
         return buffer.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return .failed }
             while total < count {
@@ -927,13 +930,26 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
                 if n < 0 {
                     let err = errno
                     if err == EINTR { continue }
-                    if allowIdleTimeout && total == 0 && (err == EAGAIN || err == EWOULDBLOCK) {
-                        return .idleTimeout
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        if allowIdleTimeout && total == 0 {
+                            return .idleTimeout
+                        }
+                        if !connection.isOpen {
+                            return .failed
+                        }
+                        let now = Date()
+                        if partialDeadline == nil {
+                            partialDeadline = now.addingTimeInterval(maxAssemblySeconds)
+                        } else if let deadline = partialDeadline, now >= deadline {
+                            return .failed
+                        }
+                        continue
                     }
                     return .failed
                 }
                 if n == 0 { return .failed }
                 total += n
+                partialDeadline = nil
             }
             return .success
         }
@@ -1056,6 +1072,9 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         }
         _ = Darwin.fcntl(fds[0], F_SETFD, FD_CLOEXEC)
         _ = Darwin.fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         // Increase datagram socket buffers for VM burst frames (up to 1 MiB, falling back cleanly).
         var bufSize: Int32 = 1_048_576
@@ -1096,7 +1115,7 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
     }
 
     /// Delivers a valid Ethernet frame received from the Ditto Egress Relay back to the guest
-    /// over the host end of the `socketpair(2)`.
+    /// over the host end of the `socketpair(2)`. Only counts successful socket writes.
     @discardableResult
     func deliverInboundRelayFrame(_ frame: Data) -> Bool {
         guard frame.count >= 14, frame.count <= filter.config.maxFrameBytes else {
@@ -1105,13 +1124,16 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         lock.lock()
         let activeHostFD = hostFD
         let isRunning = running
+        lock.unlock()
         guard isRunning, activeHostFD >= 0 else {
-            lock.unlock()
             return false
         }
+        guard Self.writeDatagram(frame, to: activeHostFD) else {
+            return false
+        }
+        lock.lock()
         inboundCount += 1
         lock.unlock()
-        Self.writeDatagram(frame, to: activeHostFD)
         return true
     }
 
@@ -1130,11 +1152,12 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
 
         case .localARPReply(let replyFrame):
             lock.lock()
-            arpReplyCount += 1
             let activeHostFD = hostFD
             lock.unlock()
-            if activeHostFD >= 0 {
-                Self.writeDatagram(replyFrame, to: activeHostFD)
+            if activeHostFD >= 0, Self.writeDatagram(replyFrame, to: activeHostFD) {
+                lock.lock()
+                arpReplyCount += 1
+                lock.unlock()
             }
             return .localARPReply(replyFrame)
 
@@ -1295,10 +1318,15 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         lock.unlock()
     }
 
-    private static func writeDatagram(_ data: Data, to fd: Int32) {
+    @discardableResult
+    private static func writeDatagram(_ data: Data, to fd: Int32) -> Bool {
         data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = Darwin.write(fd, base, raw.count)
+            guard let base = raw.baseAddress else { return false }
+            while true {
+                let n = Darwin.write(fd, base, raw.count)
+                if n < 0 && errno == EINTR { continue }
+                return n == raw.count
+            }
         }
     }
 }
