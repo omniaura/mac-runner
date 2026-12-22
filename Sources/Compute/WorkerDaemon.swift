@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 // MARK: - Worker Policy, Driver & Ready Status Contracts
 
@@ -57,6 +58,7 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
     var selfTestRelay: Bool
     var readyFilePath: String?
     var relayTimeoutSeconds: Int
+    var relayTLSCACertPath: String?
     var attestationStorageDirectory: URL?
 
     init(
@@ -76,6 +78,7 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         selfTestRelay: Bool = false,
         readyFilePath: String? = nil,
         relayTimeoutSeconds: Int = 5,
+        relayTLSCACertPath: String? = nil,
         attestationStorageDirectory: URL? = nil
     ) {
         self.backendURL = backendURL
@@ -94,6 +97,7 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         self.selfTestRelay = selfTestRelay
         self.readyFilePath = readyFilePath
         self.relayTimeoutSeconds = max(1, relayTimeoutSeconds)
+        self.relayTLSCACertPath = relayTLSCACertPath
         self.attestationStorageDirectory = attestationStorageDirectory
     }
 
@@ -654,6 +658,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     let enforceSeatbeltOnExec: Bool
 
     private var activeLeases: Set<String> = []
+    private var createdLeases: Set<String> = []
 
     init(
         leaseRoot: String,
@@ -698,7 +703,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             case "read_file":
                 return try handleReadFile(job)
             case "stop_vm":
-                return try handleStopOrDeleteVM(job, wipeWorkspace: true)
+                return try handleStopOrDeleteVM(job, wipeWorkspace: false)
             case "delete_vm":
                 return try handleStopOrDeleteVM(job, wipeWorkspace: true)
             default:
@@ -710,8 +715,9 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     }
 
     func cleanupAllLeases() async {
-        let leases = activeLeases
+        let leases = activeLeases.union(createdLeases)
         activeLeases.removeAll()
+        createdLeases.removeAll()
         for leaseId in leases {
             if let dir = try? leaseBaseDirectory(for: leaseId) {
                 try? FileManager.default.removeItem(atPath: dir)
@@ -912,6 +918,9 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             let nextFD = Darwin.openat(currentFD, fixedComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard nextFD >= 0 else {
                 let err = errno
+                if err == ENOENT, mode == .read {
+                    return nil
+                }
                 if err == ELOOP || err == ENOTDIR {
                     throw WorkerDaemonError.workspaceJailViolation(
                         "Lease workspace component '\(fixedComponent)' is not a real directory"
@@ -1025,16 +1034,25 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
 
     // MARK: - Job Handlers
 
+    /// Enforces the configured `maxSlots` cap before materializing directories or activating
+    /// a lease, preventing `write_file`, `read_file`, or `exec` from bypassing the slot limit.
+    private func acquireLeaseSlotAndDirectories(for leaseId: String) throws -> (base: String, work: String, tmp: String) {
+        if !activeLeases.contains(leaseId) && activeLeases.count >= maxSlots {
+            throw WorkerDaemonError.driverError(
+                "No available worker slots (\(activeLeases.count)/\(maxSlots) active)"
+            )
+        }
+        let dirs = try ensureLeaseDirectories(for: leaseId)
+        activeLeases.insert(leaseId)
+        createdLeases.insert(leaseId)
+        return dirs
+    }
+
     private func handleStartVM(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
         let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
         let leaseId = try Self.validateLeaseID(payload?.leaseId ?? job.leaseId)
 
-        if !activeLeases.contains(leaseId) && activeLeases.count >= maxSlots {
-            return .failed("No available worker slots (\(activeLeases.count)/\(maxSlots) active)")
-        }
-
-        _ = try ensureLeaseDirectories(for: leaseId)
-        activeLeases.insert(leaseId)
+        _ = try acquireLeaseSlotAndDirectories(for: leaseId)
 
         return .completed(.object([
             "leaseId": .string(leaseId),
@@ -1048,12 +1066,11 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         }
         let payload = try rawPayload.decodePayload(WriteFileJobPayload.self)
         let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
-        _ = try ensureLeaseDirectories(for: leaseId)
-        activeLeases.insert(leaseId)
 
         guard let data = Data(base64Encoded: payload.dataBase64) else {
             throw WorkerDaemonError.invalidJobPayload("write_file dataBase64 is not valid base64")
         }
+        _ = try acquireLeaseSlotAndDirectories(for: leaseId)
 
         guard let fd = try openPinnedLeaseFile(
             leaseId: leaseId,
@@ -1094,12 +1111,13 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         }
         let payload = try rawPayload.decodePayload(ReadFileJobPayload.self)
         let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
-        _ = try ensureLeaseDirectories(for: leaseId)
-        activeLeases.insert(leaseId)
 
         let requestedMax = payload.maxBytes ?? Self.defaultMaxReadBytes
         let limit = max(1, min(requestedMax > 0 ? requestedMax : Self.defaultMaxReadBytes, Self.hardMaxReadBytes))
 
+        // Read-only operations must neither materialize new lease directories nor consume a
+        // VM slot in `activeLeases`. If the lease or file does not exist, openPinnedLeaseFile
+        // returns nil (while still enforcing lease ID, path traversal, and O_NOFOLLOW checks).
         guard let fd = try openPinnedLeaseFile(
             leaseId: leaseId,
             rawPath: payload.path,
@@ -1152,8 +1170,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             throw WorkerDaemonError.invalidJobPayload("exec argv must be non-empty")
         }
         let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
-        let dirs = try ensureLeaseDirectories(for: leaseId)
-        activeLeases.insert(leaseId)
+        let dirs = try acquireLeaseSlotAndDirectories(for: leaseId)
 
         let cwdPath: String
         if let rawCwd = payload.cwd, !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1413,6 +1430,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
 
         activeLeases.remove(leaseId)
         if wipeWorkspace {
+            createdLeases.remove(leaseId)
             let baseDir = try leaseBaseDirectory(for: leaseId)
             if FileManager.default.fileExists(atPath: baseDir) {
                 try FileManager.default.removeItem(atPath: baseDir)
@@ -1683,6 +1701,7 @@ actor WorkerDaemon {
     private let backend: MacComputeBackendClient
     private let attestationService: HardwareAttestationService
     private let executor: any WorkerJobExecuting
+    private let relayTLSTrustAnchors: [SecCertificate]?
     private let logger: @Sendable (String) -> Void
 
     private var nodeId: String?
@@ -1728,6 +1747,15 @@ actor WorkerDaemon {
             storageDirectory: attestDir,
             forceSoftwareFallback: config.allowDevAttestation
         )
+
+        if let caPath = config.relayTLSCACertPath {
+            if config.accessPolicy == .publicPool {
+                throw WorkerDaemonError.driverError("--relay-ca-cert is not permitted with --access-policy public_pool")
+            }
+            self.relayTLSTrustAnchors = try DittoEgressRelayClient.loadCertificates(fromPEMOrDERFileAt: caPath)
+        } else {
+            self.relayTLSTrustAnchors = nil
+        }
 
         if let executor {
             self.executor = executor
@@ -2069,14 +2097,22 @@ actor WorkerDaemon {
 
     private func establishAuthenticatedRelaySession(nodeId: String) async throws {
         let session = try await backend.createEgressSession(nodeId: nodeId)
-        let normalizedEndpoint: String
+        let parsedEndpoint: ParsedRelayEndpoint
         do {
-            normalizedEndpoint = try DittoEgressRelayClient.normalizeEndpoint(session.relayEndpoint)
+            parsedEndpoint = try DittoEgressRelayClient.parseEndpoint(session.relayEndpoint)
         } catch {
             throw WorkerDaemonError.egressSessionUnavailable("Invalid relayEndpoint '\(session.relayEndpoint)'")
         }
+        guard parsedEndpoint.scheme != .tcp else {
+            throw WorkerDaemonError.egressSessionUnavailable(
+                "Refusing plaintext tcp:// relayEndpoint '\(session.relayEndpoint)'; TLS is required for authenticated sessions"
+            )
+        }
 
-        let client = DittoEgressRelayClient(endpoint: normalizedEndpoint)
+        let client = DittoEgressRelayClient(
+            endpoint: session.relayEndpoint,
+            tlsTrustAnchors: relayTLSTrustAnchors
+        )
         let authResult: EgressRelayAuthResult
         let pong: EgressRelayPong
         let rttMs: Int
@@ -2135,7 +2171,7 @@ actor WorkerDaemon {
         self.relayEgressIp = pong.egressIp ?? authResult.egressIp
         self.lastRelayRTTMs = rttMs
 
-        logger("[mac-runner worker] relay authenticated endpoint=\(normalizedEndpoint) egressIp=\(relayEgressIp ?? "unknown") rttMs=\(rttMs)")
+        logger("[mac-runner worker] relay authenticated (TLS) endpoint=\(parsedEndpoint.hostPort) egressIp=\(relayEgressIp ?? "unknown") rttMs=\(rttMs)")
     }
 
     private func teardownTransport() async {

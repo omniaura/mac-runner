@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 import XCTest
 @testable import MacRunner
 
@@ -32,7 +33,10 @@ final class WorkerDaemonTests: XCTestCase {
         ))
         defer { server.stop() }
 
-        let client = DittoEgressRelayClient(endpoint: "tcp://127.0.0.1:\(server.port)")
+        let client = DittoEgressRelayClient(
+            endpoint: server.tlsURL,
+            tlsTrustAnchors: server.trustAnchors
+        )
         let auth = try client.connectAndAuthenticate(sessionToken: expectedToken, timeoutSeconds: 5)
 
         XCTAssertTrue(client.isConnected)
@@ -47,7 +51,7 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertEqual(pong.droppedFrames, 3)
         XCTAssertEqual(pong.egressIp, "52.10.20.30")
 
-        // Verify raw data frame round-trip still works on the same authenticated socket.
+        // Verify raw data frame round-trip still works on the same authenticated TLS socket.
         let sampleFrame = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02])
         try client.sendFrame(sampleFrame)
         let echoed = client.receiveFrame()
@@ -63,7 +67,10 @@ final class WorkerDaemonTests: XCTestCase {
         let server = try MockLoopbackRelayServer(mode: .rejectAuthError("invalid jwt signature"))
         defer { server.stop() }
 
-        let client = DittoEgressRelayClient(endpoint: "127.0.0.1:\(server.port)")
+        let client = DittoEgressRelayClient(
+            endpoint: "127.0.0.1:\(server.port)",
+            tlsTrustAnchors: server.trustAnchors
+        )
         XCTAssertThrowsError(try client.connectAndAuthenticate(sessionToken: secretToken, timeoutSeconds: 5)) { error in
             guard case EgressRelayError.authenticationFailed(let reason) = error else {
                 return XCTFail("Expected EgressRelayError.authenticationFailed, got \(error)")
@@ -81,7 +88,10 @@ final class WorkerDaemonTests: XCTestCase {
         let eofServer = try MockLoopbackRelayServer(mode: .closeImmediately)
         defer { eofServer.stop() }
 
-        let eofClient = DittoEgressRelayClient(endpoint: "127.0.0.1:\(eofServer.port)")
+        let eofClient = DittoEgressRelayClient(
+            endpoint: eofServer.tlsURL,
+            tlsTrustAnchors: eofServer.trustAnchors
+        )
         XCTAssertThrowsError(try eofClient.connectAndAuthenticate(sessionToken: "tok-eof", timeoutSeconds: 3)) { error in
             guard case EgressRelayError.authenticationFailed = error else {
                 return XCTFail("Expected authenticationFailed on EOF, got \(error)")
@@ -93,7 +103,10 @@ final class WorkerDaemonTests: XCTestCase {
         let garbageServer = try MockLoopbackRelayServer(mode: .sendRawFrame(Data("not-json{".utf8)))
         defer { garbageServer.stop() }
 
-        let garbageClient = DittoEgressRelayClient(endpoint: "127.0.0.1:\(garbageServer.port)")
+        let garbageClient = DittoEgressRelayClient(
+            endpoint: garbageServer.tlsURL,
+            tlsTrustAnchors: garbageServer.trustAnchors
+        )
         XCTAssertThrowsError(try garbageClient.connectAndAuthenticate(sessionToken: "tok-badjson", timeoutSeconds: 3)) { error in
             guard case EgressRelayError.authenticationFailed = error else {
                 return XCTFail("Expected authenticationFailed on malformed JSON, got \(error)")
@@ -103,12 +116,62 @@ final class WorkerDaemonTests: XCTestCase {
     }
 
     func testRelayEndpointNormalization() throws {
+        XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tls://egress.ditto.network:443/"), "egress.ditto.network:443")
         XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tcp://127.0.0.1:443"), "127.0.0.1:443")
         XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("egress.ditto.network:8443"), "egress.ditto.network:8443")
-        // Reject tls:// fail-closed until TLS transport is implemented so credentials are never downgraded to plaintext TCP.
-        XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("tls://egress.ditto.network:443/"))
+        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("tls://egress.ditto.network:443/").scheme, .tls)
+        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("tcp://127.0.0.1:443").scheme, .tcp)
+        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("egress.ditto.network:8443").scheme, .implicit)
         XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("http://bad-scheme.example:443"))
         XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("not-an-endpoint"))
+    }
+
+    func testRelayClientRejectsPlaintextTCPAndUntrustedCertWithoutSendingToken() throws {
+        let secretJWT = "eyJhbGciOiJIUzI1NiJ9.NEVER_SEND_OVER_PLAINTEXT_OR_UNTRUSTED.sig"
+
+        // 1. Explicit tcp:// scheme must fail closed BEFORE opening any socket.
+        let spy = try PlaintextSpyServer()
+        defer { spy.stop() }
+
+        let tcpClient = DittoEgressRelayClient(endpoint: "tcp://127.0.0.1:\(spy.port)")
+        XCTAssertThrowsError(try tcpClient.connectAndAuthenticate(sessionToken: secretJWT, timeoutSeconds: 3)) { error in
+            guard case EgressRelayError.authenticationFailed(let reason) = error else {
+                return XCTFail("Expected authenticationFailed for tcp://, got \(error)")
+            }
+            XCTAssertTrue(reason.lowercased().contains("tls"))
+        }
+        XCTAssertFalse(tcpClient.isConnected)
+        XCTAssertEqual(spy.receivedBytes.count, 0, "Plaintext tcp:// must fail closed before connecting")
+
+        // 2. Attempting TLS against a plaintext TCP server must fail the TLS handshake without sending JWT.
+        let tlsToPlainClient = DittoEgressRelayClient(
+            endpoint: "tls://127.0.0.1:\(spy.port)",
+            tlsTrustAnchors: try TestTLSFixture.shared().trustAnchors
+        )
+        XCTAssertThrowsError(try tlsToPlainClient.connectAndAuthenticate(sessionToken: secretJWT, timeoutSeconds: 2))
+        XCTAssertFalse(tlsToPlainClient.isConnected)
+        XCTAssertFalse(
+            String(decoding: spy.receivedBytes, as: UTF8.self).contains(secretJWT),
+            "Session JWT must NEVER appear in plaintext bytes sent to a non-TLS server"
+        )
+
+        // 3. Connecting to a real TLS server whose self-signed cert is NOT trusted must fail verification
+        // before transmitting the session JWT.
+        let tlsServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: secretJWT,
+            nodeId: "node-untrusted-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.0.0.1",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { tlsServer.stop() }
+
+        // No custom trust anchors -> evaluated strictly against system root CAs -> self-signed cert rejected!
+        let untrustedClient = DittoEgressRelayClient(endpoint: tlsServer.tlsURL)
+        XCTAssertThrowsError(try untrustedClient.connectAndAuthenticate(sessionToken: secretJWT, timeoutSeconds: 3))
+        XCTAssertFalse(untrustedClient.isConnected)
+        XCTAssertFalse(untrustedClient.isAuthenticated)
     }
 
     // MARK: - 2. WorkerCommand CLI Parsing Tests
@@ -394,7 +457,7 @@ final class WorkerDaemonTests: XCTestCase {
             XCTFail("Unexpected seatbelt probe result")
         }
 
-        // 7. stop_vm cleans up the lease workspace
+        // 7. stop_vm releases the active slot while preserving workspace files; delete_vm wipes the workspace.
         let stopOutcome = await executor.execute(job: makeJob(
             id: "job-stop",
             leaseId: leaseId,
@@ -405,7 +468,16 @@ final class WorkerDaemonTests: XCTestCase {
         let countAfterStop = await executor.activeLeaseCount
         XCTAssertEqual(countAfterStop, 0)
         let leaseDir = try await executor.leaseBaseDirectory(for: leaseId)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: leaseDir))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: leaseDir), "stop_vm must preserve lease workspace on disk")
+
+        let deleteOutcome = await executor.execute(job: makeJob(
+            id: "job-delete",
+            leaseId: leaseId,
+            kind: "delete_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+        XCTAssertEqual(deleteOutcome.status, "completed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leaseDir), "delete_vm must wipe lease workspace from disk")
     }
 
     // MARK: - 4. Full End-to-End Worker Loop Against Loopback HTTP Backend + Loopback TCP Relay
@@ -483,7 +555,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-e2e-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: queuedJobs
         )
@@ -507,7 +579,8 @@ final class WorkerDaemonTests: XCTestCase {
             allowDevAttestation: true,
             selfTestRelay: false,
             readyFilePath: readyFile.path,
-            relayTimeoutSeconds: 5
+            relayTimeoutSeconds: 5,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, logger: { _ in })
@@ -615,7 +688,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-fail-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: "expired-jwt",
             queuedJobs: []
         )
@@ -633,7 +706,8 @@ final class WorkerDaemonTests: XCTestCase {
             pollIntervalMs: 30,
             operatorConsent: MacComputeConsentInput.standard(),
             allowDevAttestation: true,
-            readyFilePath: readyFile.path
+            readyFilePath: readyFile.path,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, logger: { _ in })
@@ -667,7 +741,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-selftest-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: []
         )
@@ -685,7 +759,8 @@ final class WorkerDaemonTests: XCTestCase {
             operatorConsent: MacComputeConsentInput.standard(),
             allowDevAttestation: true,
             selfTestRelay: true,
-            readyFilePath: readyFile.path
+            readyFilePath: readyFile.path,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, logger: { _ in })
@@ -852,7 +927,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-backoff-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: [
                 makeJob(
@@ -878,7 +953,8 @@ final class WorkerDaemonTests: XCTestCase {
             pollIntervalMs: 30,
             heartbeatIntervalSec: 60,
             operatorConsent: MacComputeConsentInput.standard(),
-            allowDevAttestation: true
+            allowDevAttestation: true,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, logger: { _ in })
@@ -929,7 +1005,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-sigterm-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: []
         )
@@ -946,6 +1022,7 @@ final class WorkerDaemonTests: XCTestCase {
             "--driver", "sandboxed-workspace",
             "--lease-root", leaseRoot.path,
             "--ready-file", readyFile.path,
+            "--relay-ca-cert", relayServer.caCertPath,
             "--poll-interval-ms", "50",
             "--accept-compute-risks",
             "--allow-dev-attestation"
@@ -960,8 +1037,7 @@ final class WorkerDaemonTests: XCTestCase {
         try proc.run()
         defer {
             if proc.isRunning {
-                proc.terminate()
-                proc.waitUntilExit()
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
             }
         }
 
@@ -980,12 +1056,20 @@ final class WorkerDaemonTests: XCTestCase {
         while proc.isRunning && Date() < exitDeadline {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTAssertFalse(proc.isRunning, "Worker did not exit after SIGTERM")
+        let exitedPromptly = !proc.isRunning
+        if proc.isRunning {
+            _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(2)
+            while proc.isRunning && Date() < killDeadline {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
 
         let stderrText = String(
             data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
             encoding: .utf8
         ) ?? ""
+        XCTAssertTrue(exitedPromptly, "Worker did not exit after SIGTERM (stderr: \(stderrText))")
         XCTAssertEqual(proc.terminationReason, .exit, "Worker must exit cleanly without signal trap (stderr: \(stderrText))")
         XCTAssertEqual(proc.terminationStatus, 0, "Worker must exit with code 0 after SIGTERM drain (stderr: \(stderrText))")
         XCTAssertEqual(backendServer.drainRequests.count, 1, "Worker must call /drain on SIGTERM")
@@ -1065,7 +1149,7 @@ final class WorkerDaemonTests: XCTestCase {
         let okBackend = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-consent-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: []
         )
@@ -1083,7 +1167,8 @@ final class WorkerDaemonTests: XCTestCase {
             leaseRoot: leaseRoot.path,
             operatorConsent: explicitConsent,
             allowDevAttestation: true,
-            selfTestRelay: true
+            selfTestRelay: true,
+            relayTLSCACertPath: relayServer.caCertPath
         )
         let okDaemon = try WorkerDaemon(config: okConfig, logger: { _ in })
         _ = try await okDaemon.run()
@@ -1270,7 +1355,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-renew-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: [],
             egressSessionScriptedStatuses: [200, 503, 503, 503, 503]
@@ -1288,7 +1373,8 @@ final class WorkerDaemonTests: XCTestCase {
             heartbeatIntervalSec: 60,
             operatorConsent: MacComputeConsentInput.standard(),
             allowDevAttestation: true,
-            readyFilePath: readyFile.path
+            readyFilePath: readyFile.path,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, logger: { _ in })
@@ -1300,17 +1386,28 @@ final class WorkerDaemonTests: XCTestCase {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: readyFile.path))
+        XCTAssertEqual(backendServer.egressSessionRequests, 1)
 
-        // Kill the relay server so the bridge disconnects and triggers renewal, which will get 503.
+        // Kill the relay server so active client sockets immediately close, triggering a renewal attempt (503).
         relayServer.stop()
+        let renewAttemptDeadline = Date().addingTimeInterval(2.0)
+        while backendServer.egressSessionRequests < 2 && Date() < renewAttemptDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(
+            backendServer.egressSessionRequests,
+            2,
+            "Disconnecting the active relay client must trigger a renewal attempt"
+        )
+
         // Wait 450ms (~15 poll intervals at 30ms). With 1s renewal backoff, /egress-session must
-        // only be called at most once for the failed renewal (total <= 2 including initial bootstrap).
+        // NOT be retried again during the backoff window (total must stay exactly 2).
         try await Task.sleep(nanoseconds: 450_000_000)
 
         await daemon.requestStop()
         _ = try await runTask.value
 
-        XCTAssertLessThanOrEqual(
+        XCTAssertEqual(
             backendServer.egressSessionRequests,
             2,
             "Failed relay renewal must back off instead of retrying every 30ms poll interval (got \(backendServer.egressSessionRequests) calls)"
@@ -1466,44 +1563,56 @@ final class WorkerDaemonTests: XCTestCase {
         )
     }
 
-    func testReadFileForUnseenLeaseIsTrackedAndRemovedByCleanup() async throws {
-        let leaseRoot = tempDir.appendingPathComponent("read-cleanup-leases", isDirectory: true)
+    func testReadFileForUnseenLeaseCreatesNoDirectoryAndConsumesNoSlots() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("read-unseen-leases", isDirectory: true)
         let executor = try SandboxedWorkspaceExecutor(
             leaseRoot: leaseRoot.path,
             maxSlots: 2,
             enforceSeatbeltOnExec: false
         )
-        let leaseId = "lease-read-unseen-1"
-        let baseDir = try await executor.leaseBaseDirectory(for: leaseId)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: baseDir))
 
-        let outcome = await executor.execute(job: makeJob(
-            id: "r-unseen",
-            leaseId: leaseId,
-            kind: "read_file",
-            payload: .object([
-                "leaseId": .string(leaseId),
-                "path": .string("/work/missing.txt")
-            ])
-        ))
-        XCTAssertEqual(outcome.status, "completed")
-        if case .object(let obj) = outcome.result {
-            XCTAssertEqual(obj["notFound"], .bool(true))
-        } else {
-            XCTFail("Expected notFound response")
+        // Reading files for 3 distinct unseen leases must NOT create directories or consume VM slots.
+        for idx in 1...3 {
+            let leaseId = "lease-read-unseen-\(idx)"
+            let baseDir = try await executor.leaseBaseDirectory(for: leaseId)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: baseDir))
+
+            let outcome = await executor.execute(job: makeJob(
+                id: "r-unseen-\(idx)",
+                leaseId: leaseId,
+                kind: "read_file",
+                payload: .object([
+                    "leaseId": .string(leaseId),
+                    "path": .string("/work/missing.txt")
+                ])
+            ))
+            XCTAssertEqual(outcome.status, "completed")
+            if case .object(let obj) = outcome.result {
+                XCTAssertEqual(obj["notFound"], .bool(true))
+            } else {
+                XCTFail("Expected notFound response")
+            }
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: baseDir),
+                "read_file for unseen lease must not materialize directories on disk"
+            )
         }
 
-        let activeCountBefore = await executor.activeLeaseCount
-        XCTAssertEqual(activeCountBefore, 1, "Read-touched unseen lease must be tracked in activeLeases")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: baseDir))
+        let activeAfterReads = await executor.activeLeaseCount
+        XCTAssertEqual(activeAfterReads, 0, "read_file must not consume VM worker slots")
 
-        await executor.cleanupAllLeases()
-        let activeCountAfter = await executor.activeLeaseCount
-        XCTAssertEqual(activeCountAfter, 0)
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: baseDir),
-            "cleanupAllLeases must remove directories created by read_file for unseen leases"
-        )
+        // All maxSlots (2) real VMs can still be started after those reads.
+        for idx in 1...2 {
+            let startOutcome = await executor.execute(job: makeJob(
+                id: "start-after-reads-\(idx)",
+                leaseId: "lease-real-\(idx)",
+                kind: "start_vm",
+                payload: .object(["leaseId": .string("lease-real-\(idx)")])
+            ))
+            XCTAssertEqual(startOutcome.status, "completed")
+        }
+        let activeAfterStarts = await executor.activeLeaseCount
+        XCTAssertEqual(activeAfterStarts, 2)
     }
 
     func testHeartbeatFailuresBackOffAcrossCompletedJobs() async throws {
@@ -1538,7 +1647,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-hb-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: jobs,
             heartbeatScriptedStatuses: [200, 503, 503, 503, 503, 503, 503, 503, 503]
@@ -1554,7 +1663,8 @@ final class WorkerDaemonTests: XCTestCase {
             pollIntervalMs: 30,
             heartbeatIntervalSec: 1,
             operatorConsent: MacComputeConsentInput.standard(),
-            allowDevAttestation: true
+            allowDevAttestation: true,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, logger: { _ in })
@@ -1642,7 +1752,7 @@ final class WorkerDaemonTests: XCTestCase {
         let backendServer = try MockLoopbackBackendServer(
             expectedToken: apiToken,
             assignedNodeId: "node-longjob-1",
-            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relayEndpoint: relayServer.tlsURL,
             relaySessionToken: relayJWT,
             queuedJobs: [blockingJob],
             egressSessionTTLSeconds: 2
@@ -1659,7 +1769,8 @@ final class WorkerDaemonTests: XCTestCase {
             pollIntervalMs: 50,
             heartbeatIntervalSec: 1,
             operatorConsent: MacComputeConsentInput.standard(),
-            allowDevAttestation: true
+            allowDevAttestation: true,
+            relayTLSCACertPath: relayServer.caCertPath
         )
 
         let daemon = try WorkerDaemon(config: config, executor: blockingExecutor, logger: { _ in })
@@ -1731,11 +1842,35 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertEqual(recorded.all[0].0, 4242)
         XCTAssertEqual(recorded.all[0].1, SIGTERM)
 
-        // Subsequent signals forward immediately.
+        // Subsequent signals forward immediately while child is attached.
         forwarder.handleSignal(SIGINT)
         XCTAssertEqual(recorded.all.count, 2)
         XCTAssertEqual(recorded.all[1].0, 4242)
         XCTAssertEqual(recorded.all[1].1, SIGINT)
+
+        // Detaching after child exit prevents any further signal delivery to the reaped PID.
+        XCTAssertTrue(forwarder.detachChild().isEmpty)
+        forwarder.handleSignal(SIGTERM)
+        forwarder.handleSignal(SIGINT)
+        XCTAssertEqual(recorded.all.count, 2, "Signals after detachChild must never be forwarded to a reaped PID")
+
+        // Pre-attach detach (e.g. launch failure) returns buffered signals and blocks late attach.
+        let failedLaunchForwarder = CLIHandler.ChildSignalForwarder { pid, sig in
+            recorded.append(pid, sig)
+        }
+        failedLaunchForwarder.handleSignal(SIGTERM)
+        failedLaunchForwarder.handleSignal(SIGINT)
+        let bufferedOnFail = failedLaunchForwarder.detachChild()
+        XCTAssertEqual(bufferedOnFail, [SIGTERM, SIGINT])
+        failedLaunchForwarder.attachChild(pid: 9999)
+        XCTAssertEqual(recorded.all.count, 2, "attachChild after detachChild must not deliver signals")
+
+        var replayed: [Int32] = []
+        let exitStatus = CLIHandler.handleLaunchFailureWithBufferedSignal(SIGTERM) { sig in
+            replayed.append(sig)
+        }
+        XCTAssertEqual(replayed, [SIGTERM])
+        XCTAssertEqual(exitStatus, 128 + SIGTERM)
     }
 
     @MainActor
@@ -1763,6 +1898,231 @@ final class WorkerDaemonTests: XCTestCase {
         )
     }
 
+    func testPublicPoolRejectsCustomSandboxProfileAndCustomRelayCACert() throws {
+        let env = ["DITTO_API_TOKEN": "ditto_public_pool_token"]
+        let fakeProfile = tempDir.appendingPathComponent("permissive.sb")
+        try "(version 1)\n(allow default)\n".write(to: fakeProfile, atomically: true, encoding: .utf8)
+
+        // 1. --access-policy public_pool MUST reject --sandbox-profile
+        let customProfileRes = WorkerCommand.parse([
+            "--backend-url", "https://api.ditto.network",
+            "--access-policy", "public_pool",
+            "--sandbox",
+            "--sandbox-profile", fakeProfile.path,
+            "--accept-compute-risks"
+        ], environment: env)
+        if case .success = customProfileRes {
+            XCTFail("public_pool must reject unverified custom --sandbox-profile")
+        }
+
+        // 2. --access-policy public_pool MUST reject --relay-ca-cert
+        let caPath = try TestTLSFixture.shared().certPath
+        let customCARes = WorkerCommand.parse([
+            "--backend-url", "https://api.ditto.network",
+            "--access-policy", "public_pool",
+            "--relay-ca-cert", caPath,
+            "--accept-compute-risks"
+        ], environment: env)
+        if case .success = customCARes {
+            XCTFail("public_pool must reject custom --relay-ca-cert")
+        }
+
+        // 3. owner_only still allows --sandbox-profile and --relay-ca-cert for operator testing
+        let ownerRes = try WorkerCommand.parse([
+            "--backend-url", "https://api.ditto.network",
+            "--access-policy", "owner_only",
+            "--sandbox",
+            "--sandbox-profile", fakeProfile.path,
+            "--relay-ca-cert", caPath,
+            "--accept-compute-risks"
+        ], environment: env).get()
+        XCTAssertEqual(ownerRes.sandboxProfilePath, fakeProfile.path)
+        XCTAssertEqual(ownerRes.relayTLSCACertPath, caPath)
+
+        // 4. WorkerDaemonConfig defense-in-depth also rejects relayTLSCACertPath under public_pool
+        let leaseRoot = tempDir.appendingPathComponent("public-pool-ca-leases", isDirectory: true)
+        let badDaemonConfig = WorkerDaemonConfig(
+            backendURL: URL(string: "https://api.ditto.network")!,
+            apiToken: "ditto_public_pool_token",
+            accessPolicy: .publicPool,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            operatorConsent: MacComputeConsentInput.standard(),
+            relayTLSCACertPath: caPath
+        )
+        XCTAssertThrowsError(try WorkerDaemon(config: badDaemonConfig, logger: { _ in }))
+    }
+
+    func testStopVMPreservesWorkspaceWhileDeleteVMWipesIt() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("stop-vs-delete-leases", isDirectory: true)
+        let executor = try SandboxedWorkspaceExecutor(
+            leaseRoot: leaseRoot.path,
+            maxSlots: 1,
+            enforceSeatbeltOnExec: false
+        )
+        let leaseId = "lease-persist-1"
+        let sentinel = Data("persisted across stop_vm\n".utf8)
+
+        _ = await executor.execute(job: makeJob(
+            id: "start-1",
+            leaseId: leaseId,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+        let writeRes = await executor.execute(job: makeJob(
+            id: "write-1",
+            leaseId: leaseId,
+            kind: "write_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/state.txt"),
+                "dataBase64": .string(sentinel.base64EncodedString())
+            ])
+        ))
+        XCTAssertEqual(writeRes.status, "completed")
+
+        // stop_vm releases the active slot so another lease can run, while preserving files on disk.
+        let stopRes = await executor.execute(job: makeJob(
+            id: "stop-1",
+            leaseId: leaseId,
+            kind: "stop_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+        XCTAssertEqual(stopRes.status, "completed")
+        let activeAfterStop = await executor.activeLeaseCount
+        XCTAssertEqual(activeAfterStop, 0, "stop_vm must release the active lease slot")
+
+        let leaseDir = try await executor.leaseBaseDirectory(for: leaseId)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: leaseDir), "stop_vm must keep workspace on disk")
+
+        // Restarting the same lease still sees the previously written file.
+        let restartRes = await executor.execute(job: makeJob(
+            id: "start-2",
+            leaseId: leaseId,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+        XCTAssertEqual(restartRes.status, "completed")
+
+        let readAfterRestart = await executor.execute(job: makeJob(
+            id: "read-1",
+            leaseId: leaseId,
+            kind: "read_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/state.txt")
+            ])
+        ))
+        XCTAssertEqual(readAfterRestart.status, "completed")
+        if case .object(let obj) = readAfterRestart.result, case .string(let b64) = obj["dataBase64"] {
+            XCTAssertEqual(Data(base64Encoded: b64), sentinel)
+        } else {
+            XCTFail("Expected persisted file content after stop_vm + start_vm")
+        }
+
+        // delete_vm wipes the workspace completely.
+        let deleteRes = await executor.execute(job: makeJob(
+            id: "delete-1",
+            leaseId: leaseId,
+            kind: "delete_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+        XCTAssertEqual(deleteRes.status, "completed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leaseDir), "delete_vm must remove lease workspace")
+
+        // Stopped workspaces are still cleaned up by cleanupAllLeases() on worker shutdown.
+        let lease2 = "lease-stopped-cleanup"
+        _ = await executor.execute(job: makeJob(
+            id: "start-l2",
+            leaseId: lease2,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(lease2)])
+        ))
+        _ = await executor.execute(job: makeJob(
+            id: "stop-l2",
+            leaseId: lease2,
+            kind: "stop_vm",
+            payload: .object(["leaseId": .string(lease2)])
+        ))
+        let lease2Dir = try await executor.leaseBaseDirectory(for: lease2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lease2Dir))
+        await executor.cleanupAllLeases()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: lease2Dir),
+            "cleanupAllLeases must still remove stopped workspaces on worker shutdown"
+        )
+    }
+
+    func testFileAndExecJobsEnforceMaxSlotsCap() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("slot-cap-leases", isDirectory: true)
+        let executor = try SandboxedWorkspaceExecutor(
+            leaseRoot: leaseRoot.path,
+            maxSlots: 1,
+            enforceSeatbeltOnExec: false
+        )
+
+        // Occupy the single allowed slot with lease-1.
+        let start1 = await executor.execute(job: makeJob(
+            id: "slot-start-1",
+            leaseId: "lease-slot-1",
+            kind: "start_vm",
+            payload: .object(["leaseId": .string("lease-slot-1")])
+        ))
+        XCTAssertEqual(start1.status, "completed")
+
+        // New unseen lease-2 MUST be rejected by write_file, read_file, and exec without creating directories.
+        let lease2 = "lease-slot-overflow"
+        let lease2Dir = try await executor.leaseBaseDirectory(for: lease2)
+
+        let writeOverflow = await executor.execute(job: makeJob(
+            id: "slot-write-2",
+            leaseId: lease2,
+            kind: "write_file",
+            payload: .object([
+                "leaseId": .string(lease2),
+                "path": .string("/work/a.txt"),
+                "dataBase64": .string(Data("x".utf8).base64EncodedString())
+            ])
+        ))
+        XCTAssertEqual(writeOverflow.status, "failed")
+        XCTAssertTrue(writeOverflow.error?.contains("No available worker slots") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lease2Dir))
+
+        // read_file on an unseen lease does NOT consume a slot and does NOT materialize directories.
+        let readOverflow = await executor.execute(job: makeJob(
+            id: "slot-read-2",
+            leaseId: lease2,
+            kind: "read_file",
+            payload: .object([
+                "leaseId": .string(lease2),
+                "path": .string("/work/a.txt")
+            ])
+        ))
+        XCTAssertEqual(readOverflow.status, "completed")
+        if case .object(let obj) = readOverflow.result {
+            XCTAssertEqual(obj["notFound"], .bool(true))
+        } else {
+            XCTFail("Expected notFound:true for unseen lease read_file")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lease2Dir))
+
+        let execOverflow = await executor.execute(job: makeJob(
+            id: "slot-exec-2",
+            leaseId: lease2,
+            kind: "exec",
+            payload: .object([
+                "leaseId": .string(lease2),
+                "argv": .array([.string("/bin/echo"), .string("nope")])
+            ])
+        ))
+        XCTAssertEqual(execOverflow.status, "failed")
+        XCTAssertTrue(execOverflow.error?.contains("No available worker slots") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lease2Dir))
+
+        let activeCount = await executor.activeLeaseCount
+        XCTAssertEqual(activeCount, 1)
+    }
+
     // MARK: - Helpers
 
     private func makeJob(
@@ -1783,7 +2143,168 @@ final class WorkerDaemonTests: XCTestCase {
     }
 }
 
-// MARK: - Real Loopback POSIX TCP Relay Mock Server
+// MARK: - Ephemeral Self-Signed TLS Test Fixture (Zero Keychain Touch)
+
+private final class TestTLSFixture: @unchecked Sendable {
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fixture: TestTLSFixture?
+
+        func getOrCreate() throws -> TestTLSFixture {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = fixture { return existing }
+            let created = try TestTLSFixture()
+            fixture = created
+            return created
+        }
+    }
+
+    private static let cache = Cache()
+
+    let certPath: String
+    let keyPath: String
+    let trustAnchors: [SecCertificate]
+
+    static func shared() throws -> TestTLSFixture {
+        try cache.getOrCreate()
+    }
+
+    private init() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ditto-relay-tls-fixture-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let certURL = dir.appendingPathComponent("relay-cert.pem")
+        let keyURL = dir.appendingPathComponent("relay-key.pem")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        proc.arguments = [
+            "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", keyURL.path,
+            "-out", certURL.path,
+            "-days", "1", "-nodes",
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+            "-addext", "extendedKeyUsage=serverAuth"
+        ]
+        let exitSema = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSema.signal()
+        }
+        let errPipe = Pipe()
+        proc.standardOutput = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        _ = exitSema.wait(timeout: .now() + .seconds(15))
+        guard !proc.isRunning, proc.terminationStatus == 0 else {
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "WorkerDaemonTests", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "openssl failed to generate test cert: \(errText)"
+            ])
+        }
+
+        self.certPath = certURL.path
+        self.keyPath = keyURL.path
+        self.trustAnchors = try DittoEgressRelayClient.loadCertificates(fromPEMOrDERFileAt: certURL.path)
+    }
+}
+
+// MARK: - Plaintext TCP Spy Server (Verifies Secrets Never Hit Plain TCP)
+
+private final class PlaintextSpyServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var stopped = false
+    private var _receivedBytes = Data()
+    private let queue = DispatchQueue(label: "test.plaintext-spy-server", attributes: .concurrent)
+
+    var receivedBytes: Data { lock.withLock { _receivedBytes } }
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var reuse: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindOK = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindOK == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: bound.sin_port)
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                var caddr = sockaddr_in()
+                var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &caddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(self.listenFD, $0, &clen)
+                    }
+                }
+                if cfd < 0 {
+                    if self.lock.withLock({ self.stopped }) { break }
+                    continue
+                }
+                self.queue.async {
+                    defer { Darwin.close(cfd) }
+                    var tv = timeval(tv_sec: 1, tv_usec: 0)
+                    _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    let n = Darwin.read(cfd, &buf, buf.count)
+                    if n > 0 {
+                        self.lock.withLock {
+                            self._receivedBytes.append(buf, count: n)
+                        }
+                    }
+                    // Immediately reply with non-TLS plaintext garbage and close so any TLS client aborts fast.
+                    let garbage = Array("NOT-TLS\r\n".utf8)
+                    _ = Darwin.write(cfd, garbage, garbage.count)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        let already = lock.withLock { () -> Bool in
+            if stopped { return true }
+            stopped = true
+            return false
+        }
+        if !already {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+    }
+
+    deinit { stop() }
+}
+
+// MARK: - Real Loopback TLS 1.2/1.3 Relay Mock Server
 
 private final class MockLoopbackRelayServer: @unchecked Sendable {
     enum Mode: Sendable {
@@ -1801,203 +2322,219 @@ private final class MockLoopbackRelayServer: @unchecked Sendable {
     }
 
     let port: UInt16
-    private let listenFD: Int32
-    private let mode: Mode
+    let tlsURL: String
+    let caCertPath: String
+    let trustAnchors: [SecCertificate]
+
+    private let process: Process
+    private let exitSemaphore = DispatchSemaphore(value: 0)
+    private let stdoutPipe: Pipe
+    private let stderrPipe: Pipe
     private let lock = NSLock()
     private var stopped = false
-    private let queue = DispatchQueue(label: "test.mock-relay-server", attributes: .concurrent)
+
+    private static let pythonServerScript = """
+import base64, json, socket, ssl, struct, sys, threading
+
+cert_path, key_path, mode_json = sys.argv[1], sys.argv[2], sys.argv[3]
+mode = json.loads(mode_json)
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(16)
+port = srv.getsockname()[1]
+print(f"READY:{port}", flush=True)
+
+def read_exact(conn, n):
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        data = conn.recv(remaining)
+        if not data:
+            return None
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+def read_frame(conn):
+    hdr = read_exact(conn, 4)
+    if hdr is None:
+        return None
+    length = struct.unpack("!I", hdr)[0]
+    if length < 1 or length > 65536:
+        return None
+    return read_exact(conn, length)
+
+def write_frame(conn, payload):
+    conn.sendall(struct.pack("!I", len(payload)) + payload)
+
+def handle_client(raw_conn):
+    conn = None
+    try:
+        conn = ctx.wrap_socket(raw_conn, server_side=True)
+        first = read_frame(conn)
+        if first is None:
+            return
+        kind = mode["kind"]
+        if kind == "closeImmediately":
+            return
+        if kind == "sendRawFrame":
+            write_frame(conn, base64.b64decode(mode["rawBase64"]))
+            return
+        if kind == "rejectAuthError":
+            write_frame(conn, json.dumps({"type": "auth_error", "error": mode["reason"]}).encode("utf-8"))
+            return
+        if kind == "accept":
+            try:
+                obj = json.loads(first.decode("utf-8"))
+            except Exception:
+                obj = {}
+            if obj.get("type") != "auth" or obj.get("sessionToken") != mode["expectedToken"]:
+                write_frame(conn, json.dumps({"type": "auth_error", "error": "invalid token"}).encode("utf-8"))
+                return
+            ok_resp = {
+                "type": "auth_ok",
+                "nodeId": mode["nodeId"],
+                "expiresAt": mode["expiresAt"],
+                "egressIp": mode["egressIp"],
+            }
+            write_frame(conn, json.dumps(ok_resp).encode("utf-8"))
+            while True:
+                frame = read_frame(conn)
+                if frame is None:
+                    return
+                try:
+                    msg = json.loads(frame.decode("utf-8"))
+                except Exception:
+                    msg = None
+                if isinstance(msg, dict) and msg.get("type") == "ping":
+                    pong = {
+                        "type": "pong",
+                        "nodeId": mode["nodeId"],
+                        "forwardedFrames": mode["forwardedFrames"],
+                        "droppedFrames": mode["droppedFrames"],
+                        "egressIp": mode["egressIp"],
+                    }
+                    write_frame(conn, json.dumps(pong).encode("utf-8"))
+                else:
+                    write_frame(conn, frame)
+    except Exception:
+        pass
+    finally:
+        for sock in (conn, raw_conn):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+while True:
+    try:
+        raw_conn, _ = srv.accept()
+    except OSError:
+        break
+    t = threading.Thread(target=handle_client, args=(raw_conn,), daemon=True)
+    t.start()
+"""
 
     init(mode: Mode) throws {
-        self.mode = mode
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw POSIXError(.EIO)
+        let fixture = try TestTLSFixture.shared()
+        self.caCertPath = fixture.certPath
+        self.trustAnchors = fixture.trustAnchors
+
+        let modeDict: [String: Any]
+        switch mode {
+        case .accept(let expectedToken, let nodeId, let expiresAt, let egressIp, let fwd, let drop):
+            modeDict = [
+                "kind": "accept",
+                "expectedToken": expectedToken,
+                "nodeId": nodeId,
+                "expiresAt": expiresAt,
+                "egressIp": egressIp,
+                "forwardedFrames": fwd,
+                "droppedFrames": drop
+            ]
+        case .rejectAuthError(let reason):
+            modeDict = ["kind": "rejectAuthError", "reason": reason]
+        case .closeImmediately:
+            modeDict = ["kind": "closeImmediately"]
+        case .sendRawFrame(let raw):
+            modeDict = ["kind": "sendRawFrame", "rawBase64": raw.base64EncodedString()]
         }
-        var reuse: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        let modeJSON = String(
+            decoding: try JSONSerialization.data(withJSONObject: modeDict),
+            as: UTF8.self
+        )
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = ["-u", "-c", Self.pythonServerScript, fixture.certPath, fixture.keyPath, modeJSON]
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+        let exitSema = self.exitSemaphore
+        proc.terminationHandler = { _ in
+            exitSema.signal()
+        }
+        try proc.run()
 
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        // Read READY:<port>\n synchronously from stdout.
+        let handle = stdoutPipe.fileHandleForReading
+        var lineData = Data()
+        while true {
+            let chunk = handle.readData(ofLength: 1)
+            if chunk.isEmpty { break }
+            if chunk[0] == 0x0A { break }
+            lineData.append(chunk)
+        }
+        let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("READY:"), let boundPort = UInt16(line.dropFirst("READY:".count)) else {
+            proc.terminate()
+            _ = exitSema.wait(timeout: .now() + .seconds(1))
+            if proc.isRunning {
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+                _ = exitSema.wait(timeout: .now() + .seconds(1))
             }
-        }
-        guard bindResult == 0, Darwin.listen(fd, 8) == 0 else {
-            Darwin.close(fd)
-            throw POSIXError(.EADDRINUSE)
+            let errText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "WorkerDaemonTests", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Mock TLS relay server failed to start (stdout='\(line)', stderr='\(errText)')"
+            ])
         }
 
-        var bound = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &bound) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
-            }
-        }
-        self.listenFD = fd
-        self.port = UInt16(bigEndian: bound.sin_port)
-
-        startAcceptLoop()
-    }
-
-    private func startAcceptLoop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            while true {
-                var clientAddr = sockaddr_in()
-                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.accept(self.listenFD, $0, &clientLen)
-                    }
-                }
-                if clientFD < 0 {
-                    if self.isStopped { break }
-                    continue
-                }
-                var noSig: Int32 = 1
-                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
-                self.queue.async {
-                    self.handleClient(clientFD)
-                }
-            }
-        }
-    }
-
-    private var isStopped: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopped
+        self.process = proc
+        self.stdoutPipe = stdoutPipe
+        self.stderrPipe = stderrPipe
+        self.port = boundPort
+        self.tlsURL = "tls://127.0.0.1:\(boundPort)"
     }
 
     func stop() {
-        lock.lock()
-        if stopped {
-            lock.unlock()
-            return
+        let shouldStop = lock.withLock { () -> Bool in
+            if stopped { return false }
+            stopped = true
+            return true
         }
-        stopped = true
-        lock.unlock()
-        _ = Darwin.shutdown(listenFD, SHUT_RDWR)
-        Darwin.close(listenFD)
+        guard shouldStop else { return }
+        if process.isRunning {
+            let pid = process.processIdentifier
+            process.terminate()
+            if exitSemaphore.wait(timeout: .now() + .milliseconds(500)) == .timedOut && process.isRunning {
+                _ = Darwin.kill(pid, SIGKILL)
+                _ = exitSemaphore.wait(timeout: .now() + .seconds(1))
+            }
+        }
+        try? stdoutPipe.fileHandleForReading.close()
+        try? stderrPipe.fileHandleForReading.close()
     }
 
     deinit {
         stop()
-    }
-
-    private func handleClient(_ fd: Int32) {
-        defer { Darwin.close(fd) }
-
-        guard let firstFrame = Self.readFrame(fd) else { return }
-
-        switch mode {
-        case .closeImmediately:
-            return
-
-        case .sendRawFrame(let raw):
-            _ = Self.writeFrame(fd, raw)
-            return
-
-        case .rejectAuthError(let reason):
-            let payload: [String: Any] = ["type": "auth_error", "error": reason]
-            if let data = try? JSONSerialization.data(withJSONObject: payload) {
-                _ = Self.writeFrame(fd, data)
-            }
-            return
-
-        case .accept(let expectedToken, let nodeId, let expiresAt, let egressIp, let fwd, let drop):
-            guard let json = try? JSONSerialization.jsonObject(with: firstFrame) as? [String: Any],
-                  (json["type"] as? String) == "auth",
-                  (json["sessionToken"] as? String) == expectedToken else {
-                let err: [String: Any] = ["type": "auth_error", "error": "invalid token"]
-                if let data = try? JSONSerialization.data(withJSONObject: err) {
-                    _ = Self.writeFrame(fd, data)
-                }
-                return
-            }
-
-            let okResp: [String: Any] = [
-                "type": "auth_ok",
-                "nodeId": nodeId,
-                "expiresAt": expiresAt,
-                "egressIp": egressIp
-            ]
-            guard let okData = try? JSONSerialization.data(withJSONObject: okResp),
-                  Self.writeFrame(fd, okData) else {
-                return
-            }
-
-            // Authenticated session loop: respond to JSON ping with pong, echo raw frames.
-            while let frame = Self.readFrame(fd) {
-                if let obj = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
-                   (obj["type"] as? String) == "ping" {
-                    let pong: [String: Any] = [
-                        "type": "pong",
-                        "nodeId": nodeId,
-                        "forwardedFrames": fwd,
-                        "droppedFrames": drop,
-                        "egressIp": egressIp
-                    ]
-                    guard let pongData = try? JSONSerialization.data(withJSONObject: pong),
-                          Self.writeFrame(fd, pongData) else {
-                        return
-                    }
-                } else {
-                    guard Self.writeFrame(fd, frame) else { return }
-                }
-            }
-        }
-    }
-
-    private static func readFrame(_ fd: Int32) -> Data? {
-        var hdr = [UInt8](repeating: 0, count: 4)
-        guard readExact(fd, &hdr, 4) else { return nil }
-        let len = (Int(hdr[0]) << 24) | (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
-        guard len >= 1, len <= 65_536 else { return nil }
-        var body = [UInt8](repeating: 0, count: len)
-        guard readExact(fd, &body, len) else { return nil }
-        return Data(body)
-    }
-
-    private static func writeFrame(_ fd: Int32, _ data: Data) -> Bool {
-        var hdr = UInt32(data.count).bigEndian
-        var out = Data(bytes: &hdr, count: 4)
-        out.append(data)
-        return out.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return false }
-            var sent = 0
-            while sent < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    return false
-                }
-                sent += n
-            }
-            return true
-        }
-    }
-
-    private static func readExact(_ fd: Int32, _ buf: inout [UInt8], _ count: Int) -> Bool {
-        var total = 0
-        return buf.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return false }
-            while total < count {
-                let n = Darwin.read(fd, base.advanced(by: total), count - total)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    return false
-                }
-                total += n
-            }
-            return true
-        }
     }
 }
 

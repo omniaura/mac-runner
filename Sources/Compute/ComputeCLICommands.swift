@@ -671,6 +671,7 @@ struct WorkerCommand: Equatable {
     var allowDevAttestation: Bool = false
     var selfTestRelay: Bool = false
     var readyFilePath: String?
+    var relayTLSCACertPath: String?
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
@@ -680,6 +681,7 @@ struct WorkerCommand: Equatable {
                                                       [--driver virtualization|sandboxed-workspace]
                                                       [--sandbox] [--sandbox-profile <path>]
                                                       [--lease-root <path>] [--egress-relay <host:port>]
+                                                      [--relay-ca-cert <path>]
                                                       [--poll-interval-ms <N>] [--heartbeat-interval-sec <N>]
                                                       [--max-slots <1|2>] [--ready-file <path>]
                                                       [--self-test-relay] [--allow-dev-attestation]
@@ -707,6 +709,7 @@ struct WorkerCommand: Equatable {
         var allowDevAttestation = false
         var selfTestRelay = false
         var readyFilePath: String?
+        var relayTLSCACertPath: String?
 
         var i = 0
         while i < args.count {
@@ -803,6 +806,12 @@ struct WorkerCommand: Equatable {
                 }
                 readyFilePath = args[i + 1]
                 i += 2
+            case "--relay-ca-cert":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--relay-ca-cert requires a PEM/DER certificate file path"))
+                }
+                relayTLSCACertPath = args[i + 1]
+                i += 2
             default:
                 return .failure(.message("Unknown option '\(arg)'"))
             }
@@ -840,6 +849,13 @@ struct WorkerCommand: Equatable {
             }
         }
 
+        if accessPolicy == .publicPool, sandboxProfilePath != nil {
+            return .failure(.message("--sandbox-profile is not supported with --access-policy public_pool"))
+        }
+        if accessPolicy == .publicPool, relayTLSCACertPath != nil {
+            return .failure(.message("--relay-ca-cert is not supported with --access-policy public_pool"))
+        }
+
         return .success(WorkerCommand(
             backendURL: parsedURL,
             apiToken: rawToken,
@@ -856,7 +872,8 @@ struct WorkerCommand: Equatable {
             acceptComputeRisks: acceptComputeRisks,
             allowDevAttestation: allowDevAttestation,
             selfTestRelay: selfTestRelay,
-            readyFilePath: readyFilePath
+            readyFilePath: readyFilePath,
+            relayTLSCACertPath: relayTLSCACertPath
         ))
     }
 
@@ -876,7 +893,8 @@ struct WorkerCommand: Equatable {
             operatorConsent: acceptComputeRisks ? MacComputeConsentInput.standard() : nil,
             allowDevAttestation: allowDevAttestation,
             selfTestRelay: selfTestRelay,
-            readyFilePath: readyFilePath
+            readyFilePath: readyFilePath,
+            relayTLSCACertPath: relayTLSCACertPath
         )
     }
 
