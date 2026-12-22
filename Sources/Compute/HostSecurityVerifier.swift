@@ -938,18 +938,22 @@ enum HostSecurityVerifier {
         )
     }
 
-    // MARK: - 1. Direct Kernel SIP Check
-
-    static func checkSIP() -> SIPStatus {
-        var kernelConfig: UInt32?
+    private static func readKernelCSRConfig() -> UInt32? {
         if let handle = dlopen(nil, RTLD_NOW),
            let sym = dlsym(handle, "csr_get_active_config") {
             let fn = unsafeBitCast(sym, to: CSRGetActiveConfigFn.self)
             var config: UInt32 = 0
             if fn(&config) == 0 {
-                kernelConfig = config
+                return config
             }
         }
+        return nil
+    }
+
+    // MARK: - 1. Direct Kernel SIP Check
+
+    static func checkSIP() -> SIPStatus {
+        let kernelConfig = readKernelCSRConfig()
 
         let csrutil = runTool("/usr/bin/csrutil", arguments: ["status"])
         let csrutilOut = csrutil.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -991,13 +995,27 @@ enum HostSecurityVerifier {
     static func checkSSV() -> SSVStatus {
         let res = runTool("/usr/bin/csrutil", arguments: ["authenticated-root", "status"])
         let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authRootEnabled = res.exitCode == 0 &&
-            out.localizedCaseInsensitiveContains("enabled") &&
-            !out.localizedCaseInsensitiveContains("disabled")
 
-        // Check `/` mount via statfs + `/sbin/mount` to verify sealed APFS snapshot.
+        // Direct XNU kernel volume-seal capability query (works inside strict Seatbelt sandboxes
+        // where DiskArbitration / storagekitd / `/sbin/mount` are intentionally denied).
+        struct VolCapBuf {
+            var length: UInt32 = 0
+            var capabilities: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+            var valid: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+        }
+        var attrs = attrlist()
+        attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrs.volattr = UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_CAPABILITIES)
+        var volCapBuf = VolCapBuf()
+        let kernelVolumeSealed = getattrlist("/", &attrs, &volCapBuf, MemoryLayout<VolCapBuf>.size, 0) == 0 &&
+            volCapBuf.length >= UInt32(MemoryLayout<VolCapBuf>.size) &&
+            (volCapBuf.valid.0 & UInt32(VOL_CAP_FMT_SEALED)) != 0 &&
+            (volCapBuf.capabilities.0 & UInt32(VOL_CAP_FMT_SEALED)) != 0
+
+        // Direct XNU `statfs("/")` check for read-only APFS snapshot root.
         var rootSource: String?
         var isReadOnlyAPFS = false
+        var isReadOnlyAPFSSnapshot = false
         var fs = statfs()
         if statfs("/", &fs) == 0 {
             let fsType = withUnsafePointer(to: &fs.f_fstypename) { ptr in
@@ -1007,30 +1025,98 @@ enum HostSecurityVerifier {
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
             rootSource = mntFrom
-            let isReadOnly = (Int32(fs.f_flags) & MNT_RDONLY) != 0
+            let flags = UInt32(bitPattern: Int32(fs.f_flags))
+            let isReadOnly = (flags & UInt32(MNT_RDONLY)) != 0
+            let isSnapshot = (flags & UInt32(MNT_SNAPSHOT)) != 0
             isReadOnlyAPFS = (fsType.lowercased() == "apfs") && isReadOnly
+            isReadOnlyAPFSSnapshot = isReadOnlyAPFS && isSnapshot
         }
 
         let mountRes = runTool("/sbin/mount", arguments: [])
-        let rootMountLine = mountRes.output
-            .split(separator: "\n")
-            .first { $0.contains(" on / (") }
-            .map(String.init)
+        let rootMountLine = mountRes.exitCode == 0
+            ? mountRes.output
+                .split(separator: "\n")
+                .first { $0.contains(" on / (") }
+                .map(String.init)
+            : nil
 
         let sealedFlagInMount = rootMountLine?.localizedCaseInsensitiveContains("sealed") == true
         let readOnlyAPFSInMount = rootMountLine.map {
             $0.localizedCaseInsensitiveContains("apfs") && $0.localizedCaseInsensitiveContains("read-only")
         } ?? false
 
+        return evaluateSSV(
+            csrutilExitCode: res.exitCode,
+            csrutilOutput: out,
+            kernelCSRConfig: readKernelCSRConfig(),
+            kernelVolumeSealed: kernelVolumeSealed,
+            isReadOnlyAPFS: isReadOnlyAPFS,
+            isReadOnlyAPFSSnapshot: isReadOnlyAPFSSnapshot,
+            sealedFlagInMount: sealedFlagInMount,
+            readOnlyAPFSInMount: readOnlyAPFSInMount,
+            rootSource: rootSource
+        )
+    }
+
+    /// Pure fail-closed SSV combiner combining `csrutil` cross-check with kernel-native
+    /// `getattrlist(VOL_CAP_FMT_SEALED)`, `statfs(MNT_RDONLY|MNT_SNAPSHOT)`, and `csr_get_active_config`.
+    static func evaluateSSV(
+        csrutilExitCode: Int32,
+        csrutilOutput: String,
+        kernelCSRConfig: UInt32?,
+        kernelVolumeSealed: Bool,
+        isReadOnlyAPFS: Bool,
+        isReadOnlyAPFSSnapshot: Bool,
+        sealedFlagInMount: Bool,
+        readOnlyAPFSInMount: Bool,
+        rootSource: String?
+    ) -> SSVStatus {
+        let csrAllowUnauthenticatedRoot: UInt32 = 0x0800
+        let csrutilSaysDisabled = csrutilExitCode == 0 &&
+            csrutilOutput.localizedCaseInsensitiveContains("disabled")
+        let csrutilSaysEnabled = csrutilExitCode == 0 &&
+            csrutilOutput.localizedCaseInsensitiveContains("enabled") &&
+            !csrutilSaysDisabled
+        let kernelCSRAllowsUnauthRoot = kernelCSRConfig.map { ($0 & csrAllowUnauthenticatedRoot) != 0 } ?? false
+        let kernelAuthRootVerified = kernelCSRConfig != nil &&
+            !kernelCSRAllowsUnauthRoot &&
+            kernelVolumeSealed &&
+            isReadOnlyAPFSSnapshot
+
+        // Fail closed if either csrutil explicitly reports disabled or kernel CSR has
+        // CSR_ALLOW_UNAUTHENTICATED_ROOT (0x0800) set.
+        let authRootEnabled: Bool
+        if csrutilSaysDisabled || kernelCSRAllowsUnauthRoot {
+            authRootEnabled = false
+        } else {
+            authRootEnabled = csrutilSaysEnabled || kernelAuthRootVerified
+        }
+
         // On macOS 11+ Apple Silicon, `/` is mounted with `(apfs, sealed, local, read-only, ...)`
         // from a snapshot device (e.g. `/dev/disk3s1s1`).
-        let rootSealed = sealedFlagInMount || (authRootEnabled && isReadOnlyAPFS && readOnlyAPFSInMount)
+        let rootSealed: Bool
+        if csrutilSaysDisabled || kernelCSRAllowsUnauthRoot {
+            rootSealed = false
+        } else {
+            rootSealed = sealedFlagInMount ||
+                (kernelVolumeSealed && isReadOnlyAPFSSnapshot) ||
+                (authRootEnabled && isReadOnlyAPFS && readOnlyAPFSInMount)
+        }
+
+        let statusOutput: String?
+        if csrutilExitCode == 0 && !csrutilOutput.isEmpty {
+            statusOutput = csrutilOutput
+        } else if kernelAuthRootVerified, let cfg = kernelCSRConfig {
+            statusOutput = "kernel-verified(VOL_CAP_FMT_SEALED+MNT_SNAPSHOT+csr=0x\(String(cfg, radix: 16)))"
+        } else {
+            statusOutput = csrutilOutput.isEmpty ? nil : csrutilOutput
+        }
 
         return SSVStatus(
             authenticatedRootEnabled: authRootEnabled,
             rootMountedFromSealedSnapshot: rootSealed,
             rootMountSource: rootSource,
-            statusOutput: out.isEmpty ? nil : out
+            statusOutput: statusOutput
         )
     }
 

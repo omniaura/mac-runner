@@ -1400,6 +1400,149 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         }
     }
 
+    func testKernelNativeSSVVerificationInsideStrictSeatbeltSandbox() throws {
+        // 1. Unit tests for fail-closed evaluateSSV() combiner
+        let sandboxedKernelOK = HostSecurityVerifier.evaluateSSV(
+            csrutilExitCode: 1,
+            csrutilOutput: "csrutil: No macOS installations found",
+            kernelCSRConfig: 0x0,
+            kernelVolumeSealed: true,
+            isReadOnlyAPFS: true,
+            isReadOnlyAPFSSnapshot: true,
+            sealedFlagInMount: false,
+            readOnlyAPFSInMount: false,
+            rootSource: "/dev/disk3s1s1"
+        )
+        XCTAssertTrue(sandboxedKernelOK.authenticatedRootEnabled)
+        XCTAssertTrue(sandboxedKernelOK.rootMountedFromSealedSnapshot)
+        XCTAssertEqual(sandboxedKernelOK.statusOutput, "kernel-verified(VOL_CAP_FMT_SEALED+MNT_SNAPSHOT+csr=0x0)")
+
+        // Fail closed when csrutil explicitly reports disabled, even if kernel flags look sealed
+        let csrutilDisabled = HostSecurityVerifier.evaluateSSV(
+            csrutilExitCode: 0,
+            csrutilOutput: "Authenticated Root status: disabled",
+            kernelCSRConfig: 0x0,
+            kernelVolumeSealed: true,
+            isReadOnlyAPFS: true,
+            isReadOnlyAPFSSnapshot: true,
+            sealedFlagInMount: true,
+            readOnlyAPFSInMount: true,
+            rootSource: "/dev/disk3s1s1"
+        )
+        XCTAssertFalse(csrutilDisabled.authenticatedRootEnabled)
+        XCTAssertFalse(csrutilDisabled.rootMountedFromSealedSnapshot)
+
+        // Fail closed when kernel CSR_ALLOW_UNAUTHENTICATED_ROOT (0x0800) bit is set
+        let csrUnauthBitSet = HostSecurityVerifier.evaluateSSV(
+            csrutilExitCode: 1,
+            csrutilOutput: "",
+            kernelCSRConfig: 0x0800,
+            kernelVolumeSealed: true,
+            isReadOnlyAPFS: true,
+            isReadOnlyAPFSSnapshot: true,
+            sealedFlagInMount: false,
+            readOnlyAPFSInMount: false,
+            rootSource: "/dev/disk3s1s1"
+        )
+        XCTAssertFalse(csrUnauthBitSet.authenticatedRootEnabled)
+        XCTAssertFalse(csrUnauthBitSet.rootMountedFromSealedSnapshot)
+
+        // Fail closed when volume is not sealed or not a snapshot and csrutil is unavailable
+        let notSealed = HostSecurityVerifier.evaluateSSV(
+            csrutilExitCode: 1,
+            csrutilOutput: "",
+            kernelCSRConfig: 0x0,
+            kernelVolumeSealed: false,
+            isReadOnlyAPFS: true,
+            isReadOnlyAPFSSnapshot: true,
+            sealedFlagInMount: false,
+            readOnlyAPFSInMount: false,
+            rootSource: "/dev/disk3s1"
+        )
+        XCTAssertFalse(notSealed.authenticatedRootEnabled)
+        XCTAssertFalse(notSealed.rootMountedFromSealedSnapshot)
+
+        let missingKernelCSR = HostSecurityVerifier.evaluateSSV(
+            csrutilExitCode: 1,
+            csrutilOutput: "",
+            kernelCSRConfig: nil,
+            kernelVolumeSealed: true,
+            isReadOnlyAPFS: true,
+            isReadOnlyAPFSSnapshot: true,
+            sealedFlagInMount: false,
+            readOnlyAPFSInMount: false,
+            rootSource: "/dev/disk3s1s1"
+        )
+        XCTAssertFalse(missingKernelCSR.authenticatedRootEnabled)
+
+        // 2. Live /usr/bin/sandbox-exec verification running real `mac-runner security-check --json`
+        // inside the unmodified strict WorkerSandbox.generateSeatbeltProfile.
+        guard FileManager.default.isExecutableFile(atPath: WorkerSandbox.sandboxExecPath) else {
+            return
+        }
+
+        // Locate the built mac-runner executable next to the xctest bundle
+        let bundleDir = Bundle.allBundles
+            .first { $0.bundlePath.hasSuffix(".xctest") }?
+            .bundleURL.deletingLastPathComponent()
+        let candidatePaths = [
+            bundleDir?.appendingPathComponent("mac-runner").path,
+            bundleDir?.deletingLastPathComponent().appendingPathComponent("mac-runner").path
+        ].compactMap { $0 }
+
+        guard let builtBinaryPath = candidatePaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+
+        // Copy binary into scoped lease root (outside /Users so unmodified Seatbelt denies /Users cleanly)
+        let scopedLeaseRoot = tempDir.appendingPathComponent("live-ssv-sandbox-leases", isDirectory: true)
+        try FileManager.default.createDirectory(at: scopedLeaseRoot, withIntermediateDirectories: true)
+        let sandboxedBinaryURL = scopedLeaseRoot.appendingPathComponent("mac-runner")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: builtBinaryPath), to: sandboxedBinaryURL)
+        _ = Darwin.chmod(sandboxedBinaryURL.path, 0o755)
+
+        let profile = try WorkerSandbox.generateSeatbeltProfile(
+            config: WorkerSandboxConfig(
+                leaseDataRoot: scopedLeaseRoot.path,
+                workerBinaryPath: sandboxedBinaryURL.path
+            )
+        )
+
+        let hostSSV = HostSecurityVerifier.checkSSV()
+        let res = try WorkerSandbox.runSandboxed(
+            profileContent: profile,
+            executablePath: sandboxedBinaryURL.path,
+            arguments: ["security-check", "--json"],
+            timeoutSeconds: 10.0
+        )
+
+        // security-check exits 0 when Tier 2 eligible or 1 when non-Tier-2 (e.g. ad-hoc debug build),
+        // but always emits valid JSON posture to stdout.
+        XCTAssertTrue(res.exitCode == 0 || res.exitCode == 1, "Unexpected exit code \(res.exitCode): \(res.output)")
+        guard let jsonStart = res.output.firstIndex(of: "{"),
+              let jsonEnd = res.output.lastIndex(of: "}") else {
+            XCTFail("Expected JSON output from sandboxed security-check, got: \(res.output)")
+            return
+        }
+        let jsonData = Data(res.output[jsonStart...jsonEnd].utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let report = try decoder.decode(SecurityCheckReport.self, from: jsonData)
+        let posture = report.posture
+
+        XCTAssertTrue(posture.seatbeltSandboxActive, "Sandboxed security-check must detect active Seatbelt confinement")
+        XCTAssertEqual(
+            posture.ssv.authenticatedRootEnabled,
+            hostSSV.authenticatedRootEnabled,
+            "Kernel-native SSV authenticatedRootEnabled inside Seatbelt must match host SSV (\(String(describing: posture.ssv.statusOutput)))"
+        )
+        XCTAssertEqual(
+            posture.ssv.rootMountedFromSealedSnapshot,
+            hostSSV.rootMountedFromSealedSnapshot,
+            "Kernel-native SSV rootMountedFromSealedSnapshot inside Seatbelt must match host SSV"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeHealthyPosture(
