@@ -889,6 +889,20 @@ struct WorkerCommand: Equatable {
         return "\(formattedHost):\(port)"
     }
 
+    /// Builds the Seatbelt sandbox configuration for `mac-runner worker --sandbox`.
+    /// Never sets `allowLoopbackIPC: true`: even for loopback backends, `controlPlaneEndpoint()`
+    /// emits a strictly port-scoped `(remote tcp "localhost:<port>")` rule so arbitrary host
+    /// loopback services (Postgres, Redis, SSH, local admin APIs) remain denied fail-closed.
+    func makeSandboxConfig(workerBinaryPath: String?) -> WorkerSandboxConfig {
+        WorkerSandboxConfig(
+            leaseDataRoot: leaseRoot,
+            egressRelayEndpoint: egressRelayHint,
+            controlPlaneEndpoint: controlPlaneEndpoint(),
+            workerBinaryPath: workerBinaryPath,
+            allowLoopbackIPC: false
+        )
+    }
+
     var isLoopbackBackend: Bool {
         guard let host = backendURL.host?.lowercased() else { return false }
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"

@@ -1743,13 +1743,7 @@ enum CLIHandler {
                 if let explicitPath = command.sandboxProfilePath {
                     profilePath = explicitPath
                 } else {
-                    let config = WorkerSandboxConfig(
-                        leaseDataRoot: command.leaseRoot,
-                        egressRelayEndpoint: command.egressRelayHint,
-                        controlPlaneEndpoint: command.controlPlaneEndpoint(),
-                        workerBinaryPath: CommandLine.arguments.first,
-                        allowLoopbackIPC: command.isLoopbackBackend
-                    )
+                    let config = command.makeSandboxConfig(workerBinaryPath: CommandLine.arguments.first)
                     var profile = try WorkerSandbox.generateSeatbeltProfile(config: config)
                     if let readyPath = command.readyFilePath {
                         try WorkerSandbox.validateSandboxPath(readyPath, label: "readyFilePath", forbidUserHomes: true)

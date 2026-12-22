@@ -1317,6 +1317,33 @@ final class WorkerDaemonTests: XCTestCase {
         )
     }
 
+    func testWorkerSandboxProfileScopesLoopbackBackendToExactPortOnly() throws {
+        let leaseRoot = tempDir.appendingPathComponent("loopback-sb-leases", isDirectory: true)
+        let command = try WorkerCommand.parse([
+            "--backend-url", "http://127.0.0.1:50071",
+            "--egress-relay", "3.93.179.37:8443",
+            "--lease-root", leaseRoot.path,
+            "--sandbox",
+            "--accept-compute-risks"
+        ], environment: ["DITTO_API_TOKEN": "ditto_sb_test_token"]).get()
+
+        let sandboxConfig = command.makeSandboxConfig(workerBinaryPath: nil)
+        XCTAssertFalse(
+            sandboxConfig.allowLoopbackIPC,
+            "Worker sandbox must NEVER open wildcard loopback IPC even when backend is on 127.0.0.1"
+        )
+
+        let profile = try WorkerSandbox.generateSeatbeltProfile(config: sandboxConfig)
+        XCTAssertTrue(
+            profile.contains(#"(remote tcp "localhost:50071")"#),
+            "Seatbelt profile must allow the exact loopback backend port 50071:\n\(profile)"
+        )
+        XCTAssertFalse(
+            profile.contains("localhost:*"),
+            "Seatbelt profile must NOT contain wildcard localhost:* rule:\n\(profile)"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeJob(
