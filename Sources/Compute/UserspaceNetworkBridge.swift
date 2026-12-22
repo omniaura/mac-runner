@@ -598,10 +598,87 @@ protocol EgressRelayTransport: Sendable {
 /// POSIX length-prefixed framed TCP client for connecting to a Ditto Egress Relay endpoint.
 /// Fails closed if the endpoint cannot be connected or drops mid-session.
 final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
+    /// Reference-counted POSIX socket wrapper ensuring `close(fd)` never races with in-flight
+    /// `read`/`write` syscalls and stale failures can never tear down a replacement connection.
+    private final class RelayConnection {
+        private let lock = NSLock()
+        private var fd: Int32
+        private var closing = false
+        private var inFlightOps = 0
+
+        init(fd: Int32) {
+            self.fd = fd
+        }
+
+        var isOpen: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !closing && fd >= 0
+        }
+
+        func acquireFD() -> Int32? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closing, fd >= 0 else { return nil }
+            inFlightOps += 1
+            return fd
+        }
+
+        func releaseFD() {
+            lock.lock()
+            inFlightOps = max(0, inFlightOps - 1)
+            let fdToClose: Int32
+            if closing && inFlightOps == 0 && fd >= 0 {
+                fdToClose = fd
+                fd = -1
+            } else {
+                fdToClose = -1
+            }
+            lock.unlock()
+            if fdToClose >= 0 {
+                Darwin.close(fdToClose)
+            }
+        }
+
+        func close() {
+            lock.lock()
+            guard !closing, fd >= 0 else {
+                lock.unlock()
+                return
+            }
+            closing = true
+            let fdToShutdown = fd
+            let fdToClose: Int32
+            if inFlightOps == 0 {
+                fdToClose = fd
+                fd = -1
+            } else {
+                fdToClose = -1
+            }
+            lock.unlock()
+
+            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+            if fdToClose >= 0 {
+                Darwin.close(fdToClose)
+            }
+        }
+
+        deinit {
+            close()
+        }
+    }
+
+    private enum ReadOutcome {
+        case success
+        case idleTimeout
+        case failed
+    }
+
     let endpoint: String
     private let lock = NSLock()
-    private var fd: Int32 = -1
-    private var connected: Bool = false
+    private let writeLock = NSLock()
+    private let readLock = NSLock()
+    private var connection: RelayConnection?
 
     init(endpoint: String) {
         self.endpoint = endpoint
@@ -609,11 +686,13 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
 
     var isConnected: Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return connected && fd >= 0
+        let current = connection
+        lock.unlock()
+        return current?.isOpen == true
     }
 
-    /// Establishes a connection to the configured `host:port` Ditto Egress Relay.
+    /// Establishes a non-blocking, strictly timeout-bounded TCP connection to the configured
+    /// `host:port` Ditto Egress Relay so black-holed endpoints never stall the VM driver actor.
     func connect(timeoutSeconds: Int = 5) throws {
         guard EgressTunnelConfig.isValidEndpoint(endpoint),
               let lastColon = endpoint.lastIndex(of: ":") else {
@@ -639,23 +718,39 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         }
         defer { freeaddrinfo(firstAddr) }
 
+        let clampedTimeout = max(1, timeoutSeconds)
+        let overallDeadline = ProcessInfo.processInfo.systemUptime + TimeInterval(clampedTimeout)
         var sockFD: Int32 = -1
         var lastErrno: Int32 = ECONNREFUSED
         var ptr: UnsafeMutablePointer<addrinfo>? = firstAddr
+
         while let current = ptr {
+            let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                lastErrno = ETIMEDOUT
+                break
+            }
             let candidate = Darwin.socket(current.pointee.ai_family, current.pointee.ai_socktype, current.pointee.ai_protocol)
             if candidate >= 0 {
                 _ = Darwin.fcntl(candidate, F_SETFD, FD_CLOEXEC)
-                var tv = timeval(tv_sec: max(1, timeoutSeconds), tv_usec: 0)
-                _ = Darwin.setsockopt(candidate, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                _ = Darwin.setsockopt(candidate, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 var noSigPipe: Int32 = 1
                 _ = Darwin.setsockopt(candidate, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-                if Darwin.connect(candidate, current.pointee.ai_addr, current.pointee.ai_addrlen) == 0 {
+
+                let connectErr = Self.connectNonBlocking(
+                    fd: candidate,
+                    addr: current.pointee.ai_addr,
+                    addrLen: current.pointee.ai_addrlen,
+                    deadline: overallDeadline
+                )
+                if connectErr == 0 {
+                    var rcvTV = timeval(tv_sec: 0, tv_usec: 250_000)
+                    var sndTV = timeval(tv_sec: clampedTimeout, tv_usec: 0)
+                    _ = Darwin.setsockopt(candidate, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+                    _ = Darwin.setsockopt(candidate, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
                     sockFD = candidate
                     break
                 }
-                lastErrno = errno
+                lastErrno = connectErr
                 Darwin.close(candidate)
             }
             ptr = current.pointee.ai_next
@@ -668,22 +763,71 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             )
         }
 
+        let newConnection = RelayConnection(fd: sockFD)
         lock.lock()
-        if fd >= 0 { Darwin.close(fd) }
-        fd = sockFD
-        connected = true
+        let previous = connection
+        connection = newConnection
         lock.unlock()
+        previous?.close()
+    }
+
+    private static func connectNonBlocking(
+        fd: Int32,
+        addr: UnsafePointer<sockaddr>,
+        addrLen: socklen_t,
+        deadline: TimeInterval
+    ) -> Int32 {
+        let origFlags = Darwin.fcntl(fd, F_GETFL, 0)
+        guard origFlags >= 0, Darwin.fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) == 0 else {
+            return errno
+        }
+        defer {
+            _ = Darwin.fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
+        }
+
+        if Darwin.connect(fd, addr, addrLen) == 0 {
+            return 0
+        }
+        if errno != EINPROGRESS {
+            return errno
+        }
+
+        while true {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                return ETIMEDOUT
+            }
+            let waitMs = max(1, Int32(min(remaining * 1000.0, Double(Int32.max))))
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, waitMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return errno
+            }
+            if ready == 0 {
+                return ETIMEDOUT
+            }
+            var soError: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) != 0 {
+                return errno
+            }
+            return soError
+        }
     }
 
     func sendFrame(_ frame: Data) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
         lock.lock()
-        let activeFD = fd
-        let isUp = connected
+        let current = connection
         lock.unlock()
 
-        guard isUp, activeFD >= 0 else {
+        guard let current, let activeFD = current.acquireFD() else {
             throw EgressRelayError.relayDisconnected(endpoint)
         }
+        defer { current.releaseFD() }
 
         // 4-byte big-endian frame length prefix + raw Ethernet frame
         var header = UInt32(frame.count).bigEndian
@@ -705,65 +849,93 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             return true
         }
         if !writeOK {
-            disconnect()
+            disconnect(ifMatching: current)
             throw EgressRelayError.relayDisconnected(endpoint)
         }
     }
 
     func receiveFrame() -> Data? {
-        lock.lock()
-        let activeFD = fd
-        let isUp = connected
-        lock.unlock()
-        guard isUp, activeFD >= 0 else { return nil }
+        readLock.lock()
+        defer { readLock.unlock() }
 
-        var lenBuf = [UInt8](repeating: 0, count: 4)
-        guard readExact(fd: activeFD, into: &lenBuf, count: 4) else {
-            disconnect()
+        lock.lock()
+        let current = connection
+        lock.unlock()
+
+        guard let current, let activeFD = current.acquireFD() else {
             return nil
         }
+        defer { current.releaseFD() }
+
+        var lenBuf = [UInt8](repeating: 0, count: 4)
+        switch readExact(fd: activeFD, into: &lenBuf, count: 4, allowIdleTimeout: true) {
+        case .success:
+            break
+        case .idleTimeout:
+            return nil
+        case .failed:
+            disconnect(ifMatching: current)
+            return nil
+        }
+
         let frameLen = (Int(lenBuf[0]) << 24) | (Int(lenBuf[1]) << 16) | (Int(lenBuf[2]) << 8) | Int(lenBuf[3])
         guard frameLen > 0, frameLen <= 65_536 else {
-            disconnect()
+            disconnect(ifMatching: current)
             return nil
         }
         var frameBuf = [UInt8](repeating: 0, count: frameLen)
-        guard readExact(fd: activeFD, into: &frameBuf, count: frameLen) else {
-            disconnect()
+        switch readExact(fd: activeFD, into: &frameBuf, count: frameLen, allowIdleTimeout: false) {
+        case .success:
+            return Data(frameBuf)
+        case .idleTimeout, .failed:
+            disconnect(ifMatching: current)
             return nil
         }
-        return Data(frameBuf)
     }
 
     func disconnect() {
+        disconnect(ifMatching: nil)
+    }
+
+    private func disconnect(ifMatching expected: RelayConnection?) {
         lock.lock()
-        if fd >= 0 {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-            fd = -1
+        if let expected, connection !== expected {
+            lock.unlock()
+            return
         }
-        connected = false
+        let old = connection
+        connection = nil
         lock.unlock()
+        old?.close()
     }
 
     deinit {
         disconnect()
     }
 
-    private func readExact(fd: Int32, into buffer: inout [UInt8], count: Int) -> Bool {
+    private func readExact(
+        fd: Int32,
+        into buffer: inout [UInt8],
+        count: Int,
+        allowIdleTimeout: Bool
+    ) -> ReadOutcome {
         var total = 0
         return buffer.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return false }
+            guard let base = raw.baseAddress else { return .failed }
             while total < count {
                 let n = Darwin.read(fd, base.advanced(by: total), count - total)
                 if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
+                    let err = errno
+                    if err == EINTR { continue }
+                    if allowIdleTimeout && total == 0 && (err == EAGAIN || err == EWOULDBLOCK) {
+                        return .idleTimeout
+                    }
+                    return .failed
                 }
-                if n == 0 { return false }
+                if n == 0 { return .failed }
                 total += n
             }
-            return true
+            return .success
         }
     }
 }
@@ -833,6 +1005,7 @@ final class MockEgressRelayTransport: EgressRelayTransport, @unchecked Sendable 
 /// Telemetry snapshot of frames processed by `UserspaceNetworkBridge`.
 struct UserspaceBridgeStats: Codable, Sendable, Equatable {
     var forwardedFrames: Int
+    var inboundFrames: Int = 0
     var droppedFrames: Int
     var localARPReplies: Int
     var dropCountsByReason: [String: Int]
@@ -845,6 +1018,8 @@ struct UserspaceBridgeStats: Codable, Sendable, Equatable {
 /// - `hostFD` reads every raw Ethernet frame emitted by the guest VM, filters it through
 ///   `UserspacePacketFilter`, and forwards permitted traffic strictly to the configured
 ///   `EgressRelayTransport` (fail-closed if unconfigured or disconnected).
+/// - A dedicated inbound receive loop delivers return frames from the relay back through
+///   `hostFD` to the guest without blocking outbound guest frame processing.
 /// - Requires ZERO root privileges and ZERO `pfctl` rules, and NEVER falls back to host `vmnet` NAT.
 final class UserspaceNetworkBridge: @unchecked Sendable {
     let filter: UserspacePacketFilter
@@ -857,12 +1032,17 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
     private var relay: (any EgressRelayTransport)?
     private var running = false
     private var forwardedCount = 0
+    private var inboundCount = 0
     private var droppedCount = 0
     private var arpReplyCount = 0
     private var dropReasons: [UserspacePacketDropReason: Int] = [:]
 
     private let ioQueue = DispatchQueue(
         label: "com.ditto.mac-runner.userspace-net-bridge",
+        qos: .userInitiated
+    )
+    private let relayReceiveQueue = DispatchQueue(
+        label: "com.ditto.mac-runner.userspace-net-bridge.relay-rx",
         qos: .userInitiated
     )
 
@@ -902,10 +1082,37 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         let mapped = Dictionary(uniqueKeysWithValues: dropReasons.map { ($0.key.rawValue, $0.value) })
         return UserspaceBridgeStats(
             forwardedFrames: forwardedCount,
+            inboundFrames: inboundCount,
             droppedFrames: droppedCount,
             localARPReplies: arpReplyCount,
             dropCountsByReason: mapped
         )
+    }
+
+    private var isBridgeRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    /// Delivers a valid Ethernet frame received from the Ditto Egress Relay back to the guest
+    /// over the host end of the `socketpair(2)`.
+    @discardableResult
+    func deliverInboundRelayFrame(_ frame: Data) -> Bool {
+        guard frame.count >= 14, frame.count <= filter.config.maxFrameBytes else {
+            return false
+        }
+        lock.lock()
+        let activeHostFD = hostFD
+        let isRunning = running
+        guard isRunning, activeHostFD >= 0 else {
+            lock.unlock()
+            return false
+        }
+        inboundCount += 1
+        lock.unlock()
+        Self.writeDatagram(frame, to: activeHostFD)
+        return true
     }
 
     /// Evaluates and processes a single outbound guest Ethernet frame through the hard deny-list
@@ -1021,9 +1228,29 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
                 }
             }
         }
+
+        // Dedicated relay-to-guest receive loop so inbound responses are delivered back over
+        // `hostFD` without ever blocking guest-to-relay frame processing.
+        relayReceiveQueue.async { [weak self] in
+            while let self, self.isBridgeRunning {
+                self.lock.lock()
+                let currentRelay = self.relay
+                self.lock.unlock()
+
+                guard let currentRelay, currentRelay.isConnected else {
+                    Thread.sleep(forTimeInterval: 0.02)
+                    continue
+                }
+                if let inboundFrame = currentRelay.receiveFrame() {
+                    _ = self.deliverInboundRelayFrame(inboundFrame)
+                } else if self.isBridgeRunning {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+            }
+        }
     }
 
-    /// Stops the userspace forwarding loop, disconnects the relay, and closes host-side descriptors.
+    /// Stops both userspace forwarding loops, disconnects the relay, and closes host-side descriptors.
     func stop() {
         lock.lock()
         let wasRunning = running
@@ -1037,13 +1264,17 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         hostFD = -1
         lock.unlock()
 
+        // Wake both the guest-to-relay `poll` loop and any blocked relay `receiveFrame()` first.
         if wWrite >= 0 {
             var byte: UInt8 = 1
             _ = Darwin.write(wWrite, &byte, 1)
             Darwin.close(wWrite)
         }
+        activeRelay?.disconnect()
+
         if wasRunning {
             ioQueue.sync {}
+            relayReceiveQueue.sync {}
         }
         if wRead >= 0 {
             Darwin.close(wRead)
@@ -1051,7 +1282,6 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         if hFD >= 0 {
             Darwin.close(hFD)
         }
-        activeRelay?.disconnect()
     }
 
     deinit {

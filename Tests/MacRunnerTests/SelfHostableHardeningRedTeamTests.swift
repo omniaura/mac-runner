@@ -920,6 +920,145 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         XCTAssertEqual(resumedLease.status, .active)
     }
 
+    // MARK: - Review Hardening Regression Tests
+
+    func testReviewFixesSingleQuoteInjectionRelayResponseDeliveryLargeOutputAndFailClosedQuotas() async throws {
+        // 1. Single quotes in sandbox paths must be rejected to prevent shell injection in root setup script
+        let sqLeaseConfig = WorkerSandboxConfig(leaseDataRoot: "/var/lib/ditto'; id; '")
+        XCTAssertThrowsError(try WorkerSandbox.generateSeatbeltProfile(config: sqLeaseConfig))
+        XCTAssertThrowsError(
+            try WorkerSandbox.generateDaemonBundle(
+                config: WorkerSandboxConfig(leaseDataRoot: "/var/lib/ditto-compute/leases"),
+                seatbeltProfilePath: "/Library/Application Support/DittoCompute/worker'; id; '.sb"
+            )
+        )
+
+        // 2. UserspaceNetworkBridge delivers inbound relay frames back to the guest socketpair
+        let relay = MockEgressRelayTransport(endpoint: "egress.ditto.network:443", isConnected: true)
+        let bridge = try UserspaceNetworkBridge(
+            config: UserspaceNetworkBridgeConfig(egressPolicy: .dittoRelay),
+            relay: relay
+        )
+        try bridge.start()
+        defer { bridge.stop() }
+
+        let responseFrame = buildIPv4TCPFrame(
+            dstIP: "198.18.0.10",
+            dstPort: 54321,
+            srcIP: "1.1.1.1",
+            srcPort: 443
+        )
+        relay.enqueueInboundFrame(responseFrame)
+
+        // Poll guestFileHandle for up to 2s and verify the exact inbound Ethernet frame arrives
+        let guestFD = bridge.guestFileHandle.fileDescriptor
+        var pfd = pollfd(fd: guestFD, events: Int16(POLLIN), revents: 0)
+        let ready = Darwin.poll(&pfd, 1, 2000)
+        XCTAssertGreaterThan(ready, 0, "Expected inbound relay frame to arrive on guest socketpair")
+        var rxBuf = [UInt8](repeating: 0, count: 2048)
+        let rxBytes = Darwin.read(guestFD, &rxBuf, rxBuf.count)
+        XCTAssertEqual(rxBytes, responseFrame.count)
+        XCTAssertEqual(Data(rxBuf[0..<max(0, rxBytes)]), responseFrame)
+        XCTAssertEqual(bridge.stats.inboundFrames, 1)
+
+        // 3. runSandboxed drains >128 KiB stdout concurrently without pipe-buffer deadlock or false timeout
+        if FileManager.default.isExecutableFile(atPath: WorkerSandbox.sandboxExecPath) {
+            let scopedLeaseRoot = tempDir.appendingPathComponent("large-out-leases", isDirectory: true)
+            try FileManager.default.createDirectory(at: scopedLeaseRoot, withIntermediateDirectories: true)
+            let profile = try WorkerSandbox.generateSeatbeltProfile(
+                config: WorkerSandboxConfig(
+                    leaseDataRoot: scopedLeaseRoot.path,
+                    workerBinaryPath: "/bin/sh"
+                )
+            )
+            // Emit 160 KiB (> default 64 KiB macOS pipe buffer)
+            let res = try WorkerSandbox.runSandboxed(
+                profileContent: profile,
+                executablePath: "/bin/sh",
+                arguments: ["-c", "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'A'"],
+                timeoutSeconds: 5.0
+            )
+            XCTAssertEqual(res.exitCode, 0, "Large sandboxed stdout should not time out: \(res.output.prefix(200))")
+            XCTAssertEqual(res.output.count, 160 * 1024)
+        }
+
+        // 4. Unreadable subdirectory inside a workspace fails closed (UInt64.max) rather than counting as 0
+        let unreadableWorkspace = tempDir.appendingPathComponent("unreadable-ws", isDirectory: true)
+        let lockedSubdir = unreadableWorkspace.appendingPathComponent("secret-sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedSubdir, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 4096).write(to: lockedSubdir.appendingPathComponent("blob.bin"))
+        XCTAssertEqual(Darwin.chmod(lockedSubdir.path, 0o000), 0)
+        defer { _ = Darwin.chmod(lockedSubdir.path, 0o700) }
+        if geteuid() != 0 {
+            XCTAssertEqual(APFSCloneManager.workspaceDiskUsageBytes(at: unreadableWorkspace), UInt64.max)
+        }
+
+        // 5. A failing VM teardown on one over-quota lease must not abort quota eviction for later leases
+        actor SelectiveFailStopDriver: MacOSVMDriver {
+            nonisolated let driverName = "SelectiveFailStopDriver"
+            var running: Set<UUID> = []
+            var failStopID: UUID?
+
+            nonisolated func checkHostSupport() throws {}
+            func setFailStop(_ id: UUID) { failStopID = id }
+            func startVM(_ instance: VMInstance) async throws { running.insert(instance.id) }
+            func stopVM(id: UUID, force: Bool, gracefulTimeout: TimeInterval) async throws {
+                if id == failStopID {
+                    throw MacOSVMError.driverError("simulated stop failure")
+                }
+                running.remove(id)
+            }
+            func isRunning(id: UUID) async -> Bool { running.contains(id) }
+            func metrics(for id: UUID) async -> VMResourceMetrics? { nil }
+        }
+
+        let quotaDriver = SelectiveFailStopDriver()
+        let quotaRoot = tempDir.appendingPathComponent("vms-multi-quota", isDirectory: true)
+        let vmManager = MacOSVMManager(
+            driver: quotaDriver,
+            cloneManager: APFSCloneManager(rootDirectory: quotaRoot),
+            applyNetworkRulesDryRun: true,
+            hostPhysicalCPUs: 16,
+            hostMemoryBytes: 64 * 1_073_741_824
+        )
+        let attest = HardwareAttestationService(
+            storageDirectory: tempDir.appendingPathComponent("attest-multi-quota", isDirectory: true),
+            forceSoftwareFallback: true
+        )
+        let leaseManager = LeaseManager(
+            vmManager: vmManager,
+            attestationService: attest,
+            guardrails: HostGuardrailPolicy(maxDiskBytesPerVM: 32 * 1_073_741_824)
+        )
+        let quota = VMQuota(vcpus: 2, memoryBytes: 2 * 1_073_741_824, diskBytes: 16 * 1_073_741_824)
+        let (leaseA, _) = try await leaseManager.requestLease(
+            ComputeLeaseRequest(
+                tenantID: "t-a",
+                vmProfile: VMProfile(name: "quota-a", baseImagePath: baseImageURL.path, quota: quota, securityPolicy: .strictMultiTenant)
+            )
+        )
+        let (leaseB, _) = try await leaseManager.requestLease(
+            ComputeLeaseRequest(
+                tenantID: "t-b",
+                vmProfile: VMProfile(name: "quota-b", baseImagePath: baseImageURL.path, quota: quota, securityPolicy: .strictMultiTenant)
+            )
+        )
+        XCTAssertEqual(leaseA.status, .active)
+        XCTAssertEqual(leaseB.status, .active)
+
+        let vmA = await vmManager.vm(id: leaseA.vmID!)!
+        let vmB = await vmManager.vm(id: leaseB.vmID!)!
+        try Data(repeating: 0xEE, count: 128 * 1024).write(to: URL(fileURLWithPath: vmA.workspaceDirectory).appendingPathComponent("bloat.bin"))
+        try Data(repeating: 0xEE, count: 128 * 1024).write(to: URL(fileURLWithPath: vmB.workspaceDirectory).appendingPathComponent("bloat.bin"))
+
+        // Force vmA teardown to throw, and verify leaseB is STILL evicted cleanly
+        await quotaDriver.setFailStop(vmA.id)
+        let receipts = try await leaseManager.enforceActiveDiskQuotas(maxDiskBytesOverride: 32 * 1024)
+        XCTAssertEqual(receipts.count, 1)
+        XCTAssertEqual(receipts[0].payload.leaseId, leaseB.leaseID)
+        XCTAssertEqual(receipts[0].payload.status, .terminated)
+    }
+
     // MARK: - Helpers
 
     private func makeHealthyPosture(

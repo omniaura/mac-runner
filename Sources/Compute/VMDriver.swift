@@ -80,6 +80,26 @@ protocol MacOSVMDriver: Sendable {
 }
 
 #if canImport(Virtualization) && arch(arm64)
+/// Delegate bridge notifying `VirtualizationFrameworkVMDriver` when a guest halts or stops
+/// with an error outside an explicit `stopVM` call so the userspace network bridge & relay
+/// are never leaked.
+private final class VZMachineLifecycleDelegate: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
+    private let onStop: @Sendable () -> Void
+
+    init(onStop: @escaping @Sendable () -> Void) {
+        self.onStop = onStop
+        super.init()
+    }
+
+    func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        onStop()
+    }
+
+    func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        onStop()
+    }
+}
+
 /// Thread-safe handle wrapping a `VZVirtualMachine` and its dedicated dispatch queue.
 private final class VZMachineHandle: @unchecked Sendable {
     let machine: VZVirtualMachine
@@ -88,13 +108,15 @@ private final class VZMachineHandle: @unchecked Sendable {
     let allocatedMemoryBytes: UInt64
     let diskPath: String
     let networkBridge: UserspaceNetworkBridge?
+    let lifecycleDelegate: VZMachineLifecycleDelegate
 
     init(
         machine: VZVirtualMachine,
         queue: DispatchQueue,
         allocatedMemoryBytes: UInt64,
         diskPath: String,
-        networkBridge: UserspaceNetworkBridge? = nil
+        networkBridge: UserspaceNetworkBridge? = nil,
+        lifecycleDelegate: VZMachineLifecycleDelegate
     ) {
         self.machine = machine
         self.queue = queue
@@ -102,6 +124,11 @@ private final class VZMachineHandle: @unchecked Sendable {
         self.allocatedMemoryBytes = allocatedMemoryBytes
         self.diskPath = diskPath
         self.networkBridge = networkBridge
+        self.lifecycleDelegate = lifecycleDelegate
+    }
+
+    deinit {
+        networkBridge?.stop()
     }
 }
 
@@ -155,17 +182,29 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
 
         let vmQueue = DispatchQueue(label: "com.mac-runner.vz.\(instance.id.uuidString)")
         let machine = VZVirtualMachine(configuration: configuration, queue: vmQueue)
+        let vmID = instance.id
+        let machineObjectID = ObjectIdentifier(machine)
+        let lifecycleDelegate = VZMachineLifecycleDelegate { [weak self, weak networkBridge] in
+            // Immediately stop the userspace network bridge & relay on guest-initiated shutdown,
+            // then remove the stopped VM handle from the driver actor.
+            networkBridge?.stop()
+            Task { [weak self] in
+                await self?.cleanupStoppedVM(id: vmID, machineObjectID: machineObjectID)
+            }
+        }
         let handle = VZMachineHandle(
             machine: machine,
             queue: vmQueue,
             allocatedMemoryBytes: instance.profile.quota.memoryBytes,
             diskPath: instance.ephemeralDiskPath,
-            networkBridge: networkBridge
+            networkBridge: networkBridge,
+            lifecycleDelegate: lifecycleDelegate
         )
 
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 handle.queue.async {
+                    handle.machine.delegate = handle.lifecycleDelegate
                     handle.machine.start { result in
                         switch result {
                         case .success:
@@ -182,6 +221,12 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         }
 
         handles[instance.id] = handle
+    }
+
+    private func cleanupStoppedVM(id: UUID, machineObjectID: ObjectIdentifier) {
+        guard let existing = handles[id], ObjectIdentifier(existing.machine) == machineObjectID else { return }
+        existing.networkBridge?.stop()
+        handles.removeValue(forKey: id)
     }
 
     func stopVM(id: UUID, force: Bool, gracefulTimeout: TimeInterval) async throws {

@@ -124,13 +124,14 @@ enum WorkerSandbox {
               trimmed != "/",
               !trimmed.contains("\0"),
               !trimmed.contains("\""),
+              !trimmed.contains("'"),
               !trimmed.contains("\\"),
               !trimmed.contains("\n"),
               !trimmed.contains("\r"),
               !trimmed.contains("("),
               !trimmed.contains(")"),
               !URL(fileURLWithPath: trimmed).pathComponents.contains("..") else {
-            throw WorkerSandboxError.invalidPath("\(label) '\(path)' must be a clean absolute path without quotes, parentheses, or '..'")
+            throw WorkerSandboxError.invalidPath("\(label) '\(path)' must be a clean absolute path without quotes, apostrophes, parentheses, or '..'")
         }
         let canonical = canonicalPath(trimmed)
         if forbidUserHomes {
@@ -588,16 +589,53 @@ enum WorkerSandbox {
             return (-1, error.localizedDescription)
         }
 
+        // Close parent's write end immediately so EOF arrives as soon as the child exits,
+        // and drain stdout/stderr concurrently to prevent pipe-buffer deadlock on large output.
+        try? pipe.fileHandleForWriting.close()
+        final class OutputBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func store(_ value: Data) {
+                lock.lock()
+                data = value
+                lock.unlock()
+            }
+            func load() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return data
+            }
+        }
+        let outputBox = OutputBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outputBox.store(pipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while process.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.02)
         }
         if process.isRunning {
             process.terminate()
+            let killDeadline = Date().addingTimeInterval(1.0)
+            while process.isRunning && Date() < killDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            process.waitUntilExit()
+            _ = readGroup.wait(timeout: .now() + 1.0)
             return (-1, "sandbox-exec timed out after \(timeoutSeconds)s")
         }
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        _ = readGroup.wait(timeout: .now() + 2.0)
+
+        let data = outputBox.load()
         let output = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (process.terminationStatus, output)

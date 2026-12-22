@@ -166,12 +166,15 @@ struct APFSCloneManager: Sendable {
             includingPropertiesForKeys: nil,
             options: []
         ) else {
-            return 0
+            // Fail closed: an unreadable directory subtree must never silently count as 0 bytes.
+            return UInt64.max
         }
 
         var total: UInt64 = 0
         for child in children {
-            total = total &+ workspaceDiskUsageBytes(at: child)
+            let usage = workspaceDiskUsageBytes(at: child)
+            let (sum, overflow) = total.addingReportingOverflow(usage)
+            total = overflow ? UInt64.max : sum
         }
         return total
     }

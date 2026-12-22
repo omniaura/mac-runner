@@ -867,13 +867,18 @@ actor LeaseManager {
             let effectiveLimit = min(vm.profile.quota.diskBytes, capOverride)
             let usedBytes = await vmManager.workspaceDiskUsageBytes(for: vmID)
             if usedBytes > effectiveLimit {
-                let (_, receipt) = try await terminateLease(
-                    leaseID: lease.leaseID,
-                    reason: "\(LeaseRejectionReason.diskQuotaExceeded.rawValue):used=\(usedBytes),limit=\(effectiveLimit)",
-                    completedNormally: false,
-                    at: timestamp
-                )
-                evictedReceipts.append(receipt)
+                do {
+                    let (_, receipt) = try await terminateLease(
+                        leaseID: lease.leaseID,
+                        reason: "\(LeaseRejectionReason.diskQuotaExceeded.rawValue):used=\(usedBytes),limit=\(effectiveLimit)",
+                        completedNormally: false,
+                        at: timestamp
+                    )
+                    evictedReceipts.append(receipt)
+                } catch {
+                    // Continue enforcing disk quotas and host protections for remaining leases.
+                    continue
+                }
             }
         }
         return evictedReceipts
