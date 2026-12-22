@@ -1208,6 +1208,57 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         }
     }
 
+    func testSeatbeltProfileCompilesWithIPLiteralAndLoopbackEndpoints() throws {
+        let scopedLeaseRoot = tempDir.appendingPathComponent("ip-literal-seatbelt-leases", isDirectory: true)
+        try FileManager.default.createDirectory(at: scopedLeaseRoot, withIntermediateDirectories: true)
+
+        let profile = try WorkerSandbox.generateSeatbeltProfile(
+            config: WorkerSandboxConfig(
+                leaseDataRoot: scopedLeaseRoot.path,
+                egressRelayEndpoint: "3.93.179.37:8443",
+                controlPlaneEndpoint: "127.0.0.1:8080",
+                workerBinaryPath: "/usr/bin/true"
+            )
+        )
+
+        // Exact endpoints preserved in comments while SBPL uses only Seatbelt-legal `*` / `localhost`
+        XCTAssertTrue(profile.contains(";; Ditto Egress Relay (3.93.179.37:8443)"))
+        XCTAssertTrue(profile.contains("(allow network-outbound (remote tcp \"*:8443\"))"))
+        XCTAssertTrue(profile.contains(";; Ditto Control Plane HTTPS (127.0.0.1:8080)"))
+        XCTAssertTrue(profile.contains("(allow network-outbound (remote tcp \"localhost:8080\"))"))
+        XCTAssertFalse(profile.contains("(remote tcp \"3.93.179.37:8443\")"))
+        XCTAssertFalse(profile.contains("(remote tcp \"127.0.0.1:8080\")"))
+
+        // IPv6 loopback literal also normalizes to Seatbelt `localhost:<port>`
+        let ipv6Profile = try WorkerSandbox.generateSeatbeltProfile(
+            config: WorkerSandboxConfig(
+                leaseDataRoot: scopedLeaseRoot.path,
+                egressRelayEndpoint: "[::1]:9443",
+                controlPlaneEndpoint: "localhost:8081",
+                workerBinaryPath: "/usr/bin/true"
+            )
+        )
+        XCTAssertTrue(ipv6Profile.contains("(allow network-outbound (remote tcp \"localhost:9443\"))"))
+        XCTAssertTrue(ipv6Profile.contains("(allow network-outbound (remote tcp \"localhost:8081\"))"))
+
+        // Verify live macOS /usr/bin/sandbox-exec compiles and executes both profiles cleanly (not exit 65)
+        if FileManager.default.isExecutableFile(atPath: WorkerSandbox.sandboxExecPath) {
+            let res = try WorkerSandbox.runSandboxed(
+                profileContent: profile,
+                executablePath: "/usr/bin/true",
+                timeoutSeconds: 5.0
+            )
+            XCTAssertEqual(res.exitCode, 0, "Seatbelt must compile IP-literal/loopback profile cleanly: \(res.output)")
+
+            let res6 = try WorkerSandbox.runSandboxed(
+                profileContent: ipv6Profile,
+                executablePath: "/usr/bin/true",
+                timeoutSeconds: 5.0
+            )
+            XCTAssertEqual(res6.exitCode, 0, "Seatbelt must compile IPv6 loopback profile cleanly: \(res6.output)")
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeHealthyPosture(

@@ -391,11 +391,14 @@ enum WorkerSandbox {
         }
         let port = String(endpoint[endpoint.index(after: lastColon)...])
 
-        // macOS Seatbelt `(remote tcp ...)` accepts IP literals or `*:<port>`, not arbitrary hostnames.
-        // Pin exact IP literal when an IP is configured; otherwise scope strictly to the endpoint's port.
+        // macOS Seatbelt `(remote tcp ...)` only accepts `localhost:<port>` or `*:<port>` —
+        // arbitrary hostnames and IP literals fail compilation with exit 65
+        // ("host must be * or localhost in network address"). Exact endpoint/IP pinning is
+        // enforced in userspace by DittoEgressRelayClient / URLSession.
+        let normalizedHost = host.lowercased()
         let sbplTarget: String
-        if EgressTunnelConfig.isValidIPAddress(host) {
-            sbplTarget = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        if normalizedHost == "localhost" || normalizedHost == "127.0.0.1" || normalizedHost == "::1" {
+            sbplTarget = "localhost:\(port)"
         } else {
             sbplTarget = "*:\(port)"
         }
