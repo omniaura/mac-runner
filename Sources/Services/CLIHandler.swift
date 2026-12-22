@@ -128,6 +128,8 @@ enum CLIHandler {
             await handleProbe(args: Array(args.dropFirst()))
         case "sidecar":
             await handleSidecar(args: Array(args.dropFirst()))
+        case "worker":
+            await handleWorker(args: Array(args.dropFirst()))
         default:
             print("Unknown command: \(command)")
             printUsage()
@@ -168,6 +170,7 @@ enum CLIHandler {
           install-daemon    Generate _dittocompute unprivileged LaunchDaemon plist, profile & setup script
           probe             Inspect Apple Silicon capabilities & run micro-benchmarks (--json)
           sidecar           Run loopback-only (127.0.0.1) authenticated JSON daemon for Ditto Desktop
+          worker            Run live Ditto Mac Compute polling daemon with authenticated egress relay
           uninstall         Remove all runners and every file Mac Runner created
           help              Show this help message
           version           Show version
@@ -1705,6 +1708,154 @@ enum CLIHandler {
                 fflush(stdout)
             }
             await server.waitUntilStopped()
+        } catch {
+            writeStderr("Error: \(error.localizedDescription)\n")
+            exitCode = 1
+        }
+    }
+
+    @MainActor
+    private static func handleWorker(args: [String]) async {
+        if args.contains("--help") || args.contains("-h") {
+            print(WorkerCommand.usage)
+            return
+        }
+
+        let command: WorkerCommand
+        switch WorkerCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            writeStderr("Error: \(error.text)\n\(WorkerCommand.usage)\n")
+            exitCode = 1
+            return
+        }
+
+        if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: command.leaseRoot,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                let profilePath: String
+                var tempProfileURL: URL?
+                if let explicitPath = command.sandboxProfilePath {
+                    profilePath = explicitPath
+                } else {
+                    let config = WorkerSandboxConfig(
+                        leaseDataRoot: command.leaseRoot,
+                        egressRelayEndpoint: command.egressRelayHint,
+                        controlPlaneEndpoint: command.controlPlaneEndpoint(),
+                        workerBinaryPath: CommandLine.arguments.first,
+                        allowLoopbackIPC: command.isLoopbackBackend
+                    )
+                    var profile = try WorkerSandbox.generateSeatbeltProfile(config: config)
+                    if let readyPath = command.readyFilePath {
+                        try WorkerSandbox.validateSandboxPath(readyPath, label: "readyFilePath", forbidUserHomes: true)
+                        let canonReady = WorkerSandbox.canonicalPath(readyPath)
+                        let canonReadyDir = (canonReady as NSString).deletingLastPathComponent
+                        profile += "\n;; Explicit --ready-file output target\n"
+                        profile += "(allow file-read* file-write* (literal \"\(canonReady)\") (subpath \"\(canonReadyDir)\"))\n"
+                    }
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("mac-runner-worker-\(UUID().uuidString).sb")
+                    try profile.write(to: tmp, atomically: true, encoding: .utf8)
+                    _ = Darwin.chmod(tmp.path, 0o600)
+                    tempProfileURL = tmp
+                    profilePath = tmp.path
+                }
+                defer {
+                    if let tempProfileURL {
+                        try? FileManager.default.removeItem(at: tempProfileURL)
+                    }
+                }
+                guard let executablePath = CommandLine.arguments.first else {
+                    writeStderr("Error: could not resolve mac-runner executable path for --sandbox launch\n")
+                    exitCode = 1
+                    return
+                }
+
+                // Filter out --sandbox / --sandbox-profile before re-executing inside Seatbelt
+                // while preserving DITTO_API_TOKEN strictly in the child environment.
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: WorkerSandbox.sandboxExecPath)
+                var childArgs = ["-f", profilePath, executablePath, "worker"]
+                var idx = 0
+                while idx < args.count {
+                    if args[idx] == "--sandbox" {
+                        idx += 1
+                    } else if args[idx] == "--sandbox-profile" {
+                        idx += 2
+                    } else {
+                        childArgs.append(args[idx])
+                        idx += 1
+                    }
+                }
+                process.arguments = childArgs
+
+                // Forward SIGINT/SIGTERM to the sandboxed worker so it drains cleanly.
+                signal(SIGINT, SIG_IGN)
+                signal(SIGTERM, SIG_IGN)
+                let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+                let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                try process.run()
+                let childPID = process.processIdentifier
+                sigInt.setEventHandler { _ = kill(childPID, SIGINT) }
+                sigTerm.setEventHandler { _ = kill(childPID, SIGTERM) }
+                sigInt.resume()
+                sigTerm.resume()
+                defer {
+                    sigInt.cancel()
+                    sigTerm.cancel()
+                    signal(SIGINT, SIG_DFL)
+                    signal(SIGTERM, SIG_DFL)
+                }
+
+                process.waitUntilExit()
+                exitCode = process.terminationStatus
+                return
+            } catch {
+                writeStderr("Error launching sandboxed worker: \(error.localizedDescription)\n")
+                exitCode = 1
+                return
+            }
+        }
+
+        // Scrub DITTO_API_TOKEN from process environment immediately after parsing
+        // so spawned child job processes can NEVER inherit the bearer secret.
+        _ = unsetenv("DITTO_API_TOKEN")
+
+        do {
+            let daemon = try WorkerDaemon(config: command.toDaemonConfig())
+
+            signal(SIGINT, SIG_IGN)
+            signal(SIGTERM, SIG_IGN)
+            let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+            let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+            sigIntSource.setEventHandler {
+                Task { await daemon.requestStop() }
+            }
+            sigTermSource.setEventHandler {
+                Task { await daemon.requestStop() }
+            }
+            sigIntSource.resume()
+            sigTermSource.resume()
+            defer {
+                sigIntSource.cancel()
+                sigTermSource.cancel()
+                signal(SIGINT, SIG_DFL)
+                signal(SIGTERM, SIG_DFL)
+            }
+
+            let ready = try await daemon.run()
+            if command.selfTestRelay {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(ready)
+                print(String(decoding: data, as: UTF8.self))
+                fflush(stdout)
+            }
         } catch {
             writeStderr("Error: \(error.localizedDescription)\n")
             exitCode = 1

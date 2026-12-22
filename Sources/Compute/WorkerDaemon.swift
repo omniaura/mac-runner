@@ -1,0 +1,1780 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+// MARK: - Worker Policy, Driver & Ready Status Contracts
+
+/// Access policy for an enrolled Mac Compute worker node (`owner_only` default).
+enum WorkerAccessPolicy: String, Codable, Sendable, Equatable, CaseIterable {
+    case ownerOnly = "owner_only"
+    case publicPool = "public_pool"
+
+    init?(cliValue: String) {
+        let normalized = cliValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.init(rawValue: normalized)
+    }
+}
+
+/// Execution driver selected for `mac-runner worker`.
+enum WorkerDriverMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case virtualization = "virtualization"
+    case sandboxedWorkspace = "sandboxed-workspace"
+
+    init?(cliValue: String) {
+        let normalized = cliValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.init(rawValue: normalized)
+    }
+}
+
+/// Deterministic readiness snapshot emitted to `--ready-file` (and stdout in `--self-test-relay`)
+/// once the worker has enrolled and authenticated with the Ditto Egress Relay.
+struct WorkerReadyStatus: Codable, Sendable, Equatable {
+    var nodeId: String
+    var accessPolicy: String
+    var egressPolicy: String
+    var relayConnected: Bool
+    var relayEgressIp: String?
+    var sandboxed: Bool
+    var pid: Int32
+}
+
+/// Runtime configuration for `WorkerDaemon`.
+/// Explicitly redacts `apiToken` from string interpolation to prevent accidental log leakage.
+struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    var backendURL: URL
+    var apiToken: String
+    var accessPolicy: WorkerAccessPolicy
+    var egressPolicy: EgressPolicy
+    var driver: WorkerDriverMode
+    var sandbox: Bool
+    var sandboxProfilePath: String?
+    var leaseRoot: String
+    var pollIntervalMs: Int
+    var heartbeatIntervalSec: Int
+    var maxSlots: Int
+    var allowDevAttestation: Bool
+    var selfTestRelay: Bool
+    var readyFilePath: String?
+    var relayTimeoutSeconds: Int
+    var attestationStorageDirectory: URL?
+
+    init(
+        backendURL: URL,
+        apiToken: String,
+        accessPolicy: WorkerAccessPolicy = .ownerOnly,
+        egressPolicy: EgressPolicy = .dittoRelay,
+        driver: WorkerDriverMode = .virtualization,
+        sandbox: Bool = false,
+        sandboxProfilePath: String? = nil,
+        leaseRoot: String = WorkerSandboxConfig.defaultLeaseDataRoot,
+        pollIntervalMs: Int = 500,
+        heartbeatIntervalSec: Int = 30,
+        maxSlots: Int = 2,
+        allowDevAttestation: Bool = false,
+        selfTestRelay: Bool = false,
+        readyFilePath: String? = nil,
+        relayTimeoutSeconds: Int = 5,
+        attestationStorageDirectory: URL? = nil
+    ) {
+        self.backendURL = backendURL
+        self.apiToken = apiToken
+        self.accessPolicy = accessPolicy
+        self.egressPolicy = egressPolicy
+        self.driver = driver
+        self.sandbox = sandbox
+        self.sandboxProfilePath = sandboxProfilePath
+        self.leaseRoot = leaseRoot
+        self.pollIntervalMs = max(25, pollIntervalMs)
+        self.heartbeatIntervalSec = max(1, heartbeatIntervalSec)
+        self.maxSlots = max(1, min(maxSlots, MacOSVMConstants.maxConcurrentMacOSVMs))
+        self.allowDevAttestation = allowDevAttestation
+        self.selfTestRelay = selfTestRelay
+        self.readyFilePath = readyFilePath
+        self.relayTimeoutSeconds = max(1, relayTimeoutSeconds)
+        self.attestationStorageDirectory = attestationStorageDirectory
+    }
+
+    var description: String {
+        "WorkerDaemonConfig(backendURL: \(backendURL.absoluteString), apiToken: <redacted>, accessPolicy: \(accessPolicy.rawValue), egressPolicy: \(egressPolicy.rawValue), driver: \(driver.rawValue), sandbox: \(sandbox), leaseRoot: \(leaseRoot), maxSlots: \(maxSlots))"
+    }
+
+    var debugDescription: String { description }
+}
+
+/// Errors thrown by `WorkerDaemon`, `MacComputeBackendClient`, or lease executors.
+enum WorkerDaemonError: LocalizedError, Equatable {
+    case invalidBackendURL(String)
+    case missingAPIToken
+    case httpError(statusCode: Int, path: String, message: String)
+    case decodingError(path: String, detail: String)
+    case egressSessionUnavailable(String)
+    case relayHandshakeFailed(String)
+    case workspaceJailViolation(String)
+    case invalidLeaseID(String)
+    case invalidJobPayload(String)
+    case driverError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidBackendURL(let msg):
+            return "Invalid backend URL: \(msg)"
+        case .missingAPIToken:
+            return "DITTO_API_TOKEN environment variable is required and must be non-empty"
+        case .httpError(let statusCode, let path, let message):
+            return "Backend HTTP \(statusCode) on \(path): \(message)"
+        case .decodingError(let path, let detail):
+            return "Failed to decode backend response from \(path): \(detail)"
+        case .egressSessionUnavailable(let reason):
+            return "Ditto Egress Relay session unavailable (fail-closed): \(reason)"
+        case .relayHandshakeFailed(let reason):
+            return "Ditto Egress Relay handshake failed (fail-closed): \(reason)"
+        case .workspaceJailViolation(let reason):
+            return "Workspace jail violation: \(reason)"
+        case .invalidLeaseID(let id):
+            return "Invalid lease ID '\(id)'"
+        case .invalidJobPayload(let reason):
+            return "Invalid job payload: \(reason)"
+        case .driverError(let reason):
+            return "Worker driver error: \(reason)"
+        }
+    }
+}
+
+// MARK: - Backend HTTP Wire Contracts (`/api/v5/mac-compute/*`)
+
+struct MacComputeChallengeResponse: Codable, Sendable, Equatable {
+    var challenge: String
+    var expiresAt: String
+    var ttlSeconds: Int?
+}
+
+struct MacComputeConsentInput: Codable, Sendable, Equatable {
+    static let currentConsentVersion = "mac-compute-v1"
+    static let requiredRiskIDs = [
+        "separate_sidecar_bsl",
+        "isolated_vm_workloads",
+        "managed_sn118_gamma_credits",
+        "hardware_power_beta_risks"
+    ]
+
+    var consentVersion: String
+    var acknowledgedAt: String
+    var acknowledgedRiskIds: [String]
+
+    static func standard(at date: Date = Date()) -> MacComputeConsentInput {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return MacComputeConsentInput(
+            consentVersion: currentConsentVersion,
+            acknowledgedAt: formatter.string(from: date),
+            acknowledgedRiskIds: requiredRiskIDs
+        )
+    }
+}
+
+struct MacComputeHardwareInfo: Codable, Sendable, Equatable {
+    var chipModel: String
+    var hardwareModel: String
+    var unifiedMemoryBytes: Int64
+    var totalPhysicalCores: Int32
+    var maxVmSlots: Int
+    var activeVmSlots: Int
+    var availableVmSlots: Int
+
+    static func from(
+        capabilities: HostCapabilities,
+        maxSlots: Int,
+        activeSlots: Int
+    ) -> MacComputeHardwareInfo {
+        let clampedActive = max(0, min(activeSlots, maxSlots))
+        return MacComputeHardwareInfo(
+            chipModel: capabilities.chipModel,
+            hardwareModel: capabilities.hardwareModel,
+            unifiedMemoryBytes: Int64(min(capabilities.unifiedMemoryBytes, UInt64(Int64.max))),
+            totalPhysicalCores: Int32(capabilities.totalPhysicalCores),
+            maxVmSlots: maxSlots,
+            activeVmSlots: clampedActive,
+            availableVmSlots: max(0, maxSlots - clampedActive)
+        )
+    }
+}
+
+struct MacComputeEnrollRequest: Codable, Sendable, Equatable {
+    var challenge: String
+    var accessPolicy: String
+    var egressPolicy: String
+    var userspaceNetworkIsolated: Bool
+    var egressRelayEnforced: Bool
+    var seatbeltSandboxActive: Bool
+    var unprivilegedWorkerUser: Bool
+    var consent: MacComputeConsentInput
+    var hardware: MacComputeHardwareInfo
+    var attestation: AttestationReport
+}
+
+struct MacComputeNodeView: Codable, Sendable, Equatable {
+    var id: String
+    var status: String?
+    var accessPolicy: String?
+    var egressPolicy: String?
+    var tier2Eligible: Bool?
+}
+
+struct MacComputeEnrollResponse: Codable, Sendable, Equatable {
+    var node: MacComputeNodeView
+}
+
+struct MacComputeEgressSessionResponse: Codable, Sendable, Equatable {
+    var nodeId: String
+    var relayEndpoint: String
+    var sessionToken: String
+    var expiresAt: String
+    var ttlSeconds: Int?
+    var blockedCidrs: [String]?
+    var blockedPorts: [Int]?
+
+    func parsedExpiryDate(now: Date = Date()) -> Date {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = frac.date(from: expiresAt) {
+            return parsed
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let parsed = plain.date(from: expiresAt) {
+            return parsed
+        }
+        if let epoch = Double(expiresAt), epoch > 0 {
+            return Date(timeIntervalSince1970: epoch)
+        }
+        let ttl = max(60, ttlSeconds ?? 900)
+        return now.addingTimeInterval(TimeInterval(ttl))
+    }
+}
+
+struct MacComputeHeartbeatRequest: Codable, Sendable, Equatable {
+    var nodeId: String
+    var status: String
+    var maxVmSlots: Int
+    var activeVmSlots: Int
+    var availableVmSlots: Int
+    var networkRttMs: Int?
+    var userspaceNetworkIsolated: Bool
+    var egressRelayEnforced: Bool
+    var seatbeltSandboxActive: Bool
+    var unprivilegedWorkerUser: Bool
+    var accessPolicy: String
+    var egressPolicy: String
+    var hardware: MacComputeHardwareInfo?
+    var challenge: String?
+    var attestation: AttestationReport?
+}
+
+/// Raw JSON value wrapper used to preserve dynamic job payloads and result objects
+/// without losing types or failing on extra backend fields.
+enum WorkerJSONValue: Codable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([WorkerJSONValue])
+    case object([String: WorkerJSONValue])
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([WorkerJSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: WorkerJSONValue].self) {
+            self = .object(obj)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let b):
+            try container.encode(b)
+        case .int(let i):
+            try container.encode(i)
+        case .double(let d):
+            try container.encode(d)
+        case .string(let s):
+            try container.encode(s)
+        case .array(let arr):
+            try container.encode(arr)
+        case .object(let obj):
+            try container.encode(obj)
+        }
+    }
+
+    func decodePayload<T: Decodable>(_ type: T.Type) throws -> T {
+        let data = try JSONEncoder().encode(self)
+        return try JSONDecoder().decode(type, from: data)
+    }
+}
+
+struct MacComputeJobView: Codable, Sendable, Equatable {
+    var id: String
+    var leaseId: String
+    var nodeId: String
+    var kind: String
+    var state: String?
+    var payload: WorkerJSONValue?
+}
+
+struct MacComputePollResponse: Codable, Sendable, Equatable {
+    var job: MacComputeJobView?
+}
+
+struct MacComputeCompleteJobRequest: Codable, Sendable, Equatable {
+    var status: String
+    var error: String?
+    var result: WorkerJSONValue?
+}
+
+struct MacComputeDrainRequest: Codable, Sendable, Equatable {
+    var reason: String
+}
+
+struct MacComputeDrainResponse: Codable, Sendable, Equatable {
+    var reason: String?
+    var activeLeaseIds: [String]?
+    var activeVmIds: [String]?
+    var node: MacComputeNodeView?
+}
+
+// MARK: - Backend HTTP Client
+
+/// Authenticated HTTP client for Ditto `/api/v5/mac-compute/*` control-plane endpoints.
+/// Uses an ephemeral `URLSession` (zero disk caches/cookies) and never logs bearer tokens.
+final class MacComputeBackendClient: @unchecked Sendable {
+    let baseURL: URL
+    private let apiToken: String
+    private let session: URLSession
+
+    init(baseURL: URL, apiToken: String, requestTimeoutSeconds: TimeInterval = 30) {
+        self.baseURL = baseURL
+        self.apiToken = apiToken
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = requestTimeoutSeconds
+        sessionConfig.timeoutIntervalForResource = max(60, requestTimeoutSeconds * 2)
+        sessionConfig.httpCookieAcceptPolicy = .never
+        sessionConfig.httpShouldSetCookies = false
+        sessionConfig.urlCache = nil
+        sessionConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        self.session = URLSession(configuration: sessionConfig)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    func requestChallenge() async throws -> MacComputeChallengeResponse {
+        struct EmptyBody: Encodable {}
+        return try await postJSON(
+            path: "/api/v5/mac-compute/challenge",
+            body: EmptyBody(),
+            responseType: MacComputeChallengeResponse.self
+        )
+    }
+
+    func enroll(_ request: MacComputeEnrollRequest) async throws -> MacComputeEnrollResponse {
+        try await postJSON(
+            path: "/api/v5/mac-compute/enroll",
+            body: request,
+            responseType: MacComputeEnrollResponse.self
+        )
+    }
+
+    func createEgressSession(nodeId: String) async throws -> MacComputeEgressSessionResponse {
+        struct EmptyBody: Encodable {}
+        let encodedID = Self.escapePathSegment(nodeId)
+        return try await postJSON(
+            path: "/api/v5/mac-compute/nodes/\(encodedID)/egress-session",
+            body: EmptyBody(),
+            responseType: MacComputeEgressSessionResponse.self
+        )
+    }
+
+    func heartbeat(_ request: MacComputeHeartbeatRequest) async throws {
+        _ = try await postRaw(path: "/api/v5/mac-compute/heartbeat", body: request)
+    }
+
+    func pollJob(nodeId: String) async throws -> MacComputeJobView? {
+        struct EmptyBody: Encodable {}
+        let encodedID = Self.escapePathSegment(nodeId)
+        let response = try await postJSON(
+            path: "/api/v5/mac-compute/nodes/\(encodedID)/jobs/poll",
+            body: EmptyBody(),
+            responseType: MacComputePollResponse.self
+        )
+        return response.job
+    }
+
+    func completeJob(
+        nodeId: String,
+        jobId: String,
+        request: MacComputeCompleteJobRequest
+    ) async throws {
+        let encodedNode = Self.escapePathSegment(nodeId)
+        let encodedJob = Self.escapePathSegment(jobId)
+        _ = try await postRaw(
+            path: "/api/v5/mac-compute/nodes/\(encodedNode)/jobs/\(encodedJob)/complete",
+            body: request
+        )
+    }
+
+    func drain(nodeId: String, reason: String) async throws -> MacComputeDrainResponse? {
+        let encodedNode = Self.escapePathSegment(nodeId)
+        let data = try await postRaw(
+            path: "/api/v5/mac-compute/nodes/\(encodedNode)/drain",
+            body: MacComputeDrainRequest(reason: reason)
+        )
+        guard !data.isEmpty else { return nil }
+        return try? JSONDecoder().decode(MacComputeDrainResponse.self, from: data)
+    }
+
+    // MARK: - Internal Request Plumbing
+
+    private static func escapePathSegment(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? value
+    }
+
+    private func endpointURL(for path: String) throws -> URL {
+        var baseString = baseURL.absoluteString
+        while baseString.hasSuffix("/") {
+            baseString.removeLast()
+        }
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard let url = URL(string: baseString + normalizedPath) else {
+            throw WorkerDaemonError.invalidBackendURL("Could not compose URL for \(normalizedPath)")
+        }
+        return url
+    }
+
+    private func postJSON<Body: Encodable, Response: Decodable>(
+        path: String,
+        body: Body,
+        responseType: Response.Type
+    ) async throws -> Response {
+        let data = try await postRaw(path: path, body: body)
+        do {
+            return try JSONDecoder().decode(Response.self, from: data)
+        } catch {
+            throw WorkerDaemonError.decodingError(path: path, detail: error.localizedDescription)
+        }
+    }
+
+    private func postRaw<Body: Encodable>(path: String, body: Body) async throws -> Data {
+        let url = try endpointURL(for: path)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        request.httpBody = try encoder.encode(body)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw WorkerDaemonError.httpError(statusCode: 0, path: path, message: "Non-HTTP response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let bodyText = String(data: data.prefix(1024), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw WorkerDaemonError.httpError(
+                statusCode: http.statusCode,
+                path: path,
+                message: bodyText.isEmpty ? HTTPURLResponse.localizedString(forStatusCode: http.statusCode) : bodyText
+            )
+        }
+        return data
+    }
+}
+
+// MARK: - Job Execution Contract & Sandboxed Workspace Executor
+
+/// Structured completion payload returned by a `WorkerJobExecuting` driver for a claimed job.
+struct WorkerJobOutcome: Sendable, Equatable {
+    var status: String
+    var result: WorkerJSONValue?
+    var error: String?
+
+    static func completed(_ result: WorkerJSONValue) -> WorkerJobOutcome {
+        WorkerJobOutcome(status: "completed", result: result, error: nil)
+    }
+
+    static func failed(_ message: String) -> WorkerJobOutcome {
+        WorkerJobOutcome(status: "failed", result: nil, error: message)
+    }
+}
+
+protocol WorkerJobExecuting: Sendable {
+    var activeLeaseCount: Int { get async }
+    func execute(job: MacComputeJobView) async -> WorkerJobOutcome
+    func cleanupAllLeases() async
+}
+
+// MARK: - Job Payload Decoders
+
+private struct StartVMJobPayload: Decodable {
+    var leaseId: String?
+    var size: String?
+    var vcpu: Int?
+    var memoryGib: Int?
+    var image: String?
+    var workDir: String?
+    var resume: Bool?
+}
+
+private struct ExecJobPayload: Decodable {
+    var leaseId: String?
+    var argv: [String]
+    var cwd: String?
+    var timeoutSeconds: Int?
+}
+
+private struct WriteFileJobPayload: Decodable {
+    var leaseId: String?
+    var path: String
+    var dataBase64: String
+}
+
+private struct ReadFileJobPayload: Decodable {
+    var leaseId: String?
+    var path: String
+    var maxBytes: Int?
+}
+
+private struct LifecycleVMJobPayload: Decodable {
+    var leaseId: String?
+}
+
+/// Real-process per-lease workspace executor with strict path-traversal / symlink jail
+/// and per-`exec` macOS `/usr/bin/sandbox-exec` Seatbelt confinement.
+///
+/// Each lease is confined to `<leaseRoot>/<leaseId>/work` (0700). Every `read_file` and
+/// `write_file` validates canonical paths + `O_NOFOLLOW` so symlinks or `..` segments can
+/// never escape the lease directory, and every `exec` runs with a scrubbed environment
+/// under real `/usr/bin/sandbox-exec` (or the worker's inherited Seatbelt sandbox if already confined).
+actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
+    static let defaultMaxReadBytes = 4 * 1024 * 1024
+    static let hardMaxReadBytes = 6 * 1024 * 1024
+    static let maxExecOutputBytes = 2 * 1024 * 1024
+    static let defaultExecTimeoutSeconds = 60
+    static let maxExecTimeoutSeconds = 600
+
+    let leaseRootPath: String
+    let canonicalLeaseRootPath: String
+    let maxSlots: Int
+    let enforceSeatbeltOnExec: Bool
+
+    private var activeLeases: Set<String> = []
+
+    init(
+        leaseRoot: String,
+        maxSlots: Int = 2,
+        enforceSeatbeltOnExec: Bool = true
+    ) throws {
+        let trimmed = leaseRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else {
+            throw WorkerDaemonError.driverError("leaseRoot must be an absolute path")
+        }
+        try FileManager.default.createDirectory(
+            atPath: trimmed,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let canonical = Self.posixCanonicalPath(trimmed)
+        if enforceSeatbeltOnExec && (canonical == "/Users" || canonical.hasPrefix("/Users/") ||
+            canonical == "/Volumes" || canonical.hasPrefix("/Volumes/")) {
+            throw WorkerDaemonError.workspaceJailViolation(
+                "Sandboxed lease root '\(canonical)' must not reside inside /Users or /Volumes"
+            )
+        }
+        self.leaseRootPath = trimmed
+        self.canonicalLeaseRootPath = canonical
+        self.maxSlots = max(1, maxSlots)
+        self.enforceSeatbeltOnExec = enforceSeatbeltOnExec
+    }
+
+    var activeLeaseCount: Int {
+        activeLeases.count
+    }
+
+    func execute(job: MacComputeJobView) async -> WorkerJobOutcome {
+        do {
+            switch job.kind {
+            case "start_vm":
+                return try handleStartVM(job)
+            case "exec":
+                return try handleExec(job)
+            case "write_file":
+                return try handleWriteFile(job)
+            case "read_file":
+                return try handleReadFile(job)
+            case "stop_vm":
+                return try handleStopOrDeleteVM(job, wipeWorkspace: true)
+            case "delete_vm":
+                return try handleStopOrDeleteVM(job, wipeWorkspace: true)
+            default:
+                return .failed("Unsupported job kind '\(job.kind)'")
+            }
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    func cleanupAllLeases() async {
+        let leases = activeLeases
+        activeLeases.removeAll()
+        for leaseId in leases {
+            if let dir = try? leaseBaseDirectory(for: leaseId) {
+                try? FileManager.default.removeItem(atPath: dir)
+            }
+        }
+    }
+
+    // MARK: - Lease Validation & Path Jail
+
+    static func validateLeaseID(_ leaseId: String) throws -> String {
+        let trimmed = leaseId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0"),
+              trimmed.range(of: #"^[A-Za-z0-9._-]{1,128}$"#, options: .regularExpression) != nil else {
+            throw WorkerDaemonError.invalidLeaseID(leaseId)
+        }
+        return trimmed
+    }
+
+    func leaseBaseDirectory(for leaseId: String) throws -> String {
+        let safeID = try Self.validateLeaseID(leaseId)
+        return (canonicalLeaseRootPath as NSString).appendingPathComponent(safeID)
+    }
+
+    func leaseWorkDirectory(for leaseId: String) throws -> String {
+        let base = try leaseBaseDirectory(for: leaseId)
+        return (base as NSString).appendingPathComponent("work")
+    }
+
+    private func leaseTempDirectory(for leaseId: String) throws -> String {
+        let base = try leaseBaseDirectory(for: leaseId)
+        return (base as NSString).appendingPathComponent("tmp")
+    }
+
+    private func ensureLeaseDirectories(for leaseId: String) throws -> (base: String, work: String, tmp: String) {
+        let base = try leaseBaseDirectory(for: leaseId)
+        let work = try leaseWorkDirectory(for: leaseId)
+        let tmp = try leaseTempDirectory(for: leaseId)
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(atPath: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(atPath: tmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return (base, work, tmp)
+    }
+
+    /// Resolves a path deterministically using POSIX `realpath(3)` (walking up to the nearest
+    /// existing ancestor for not-yet-created leaves) so `/var` and `/tmp` always canonicalize
+    /// consistently to `/private/var` and `/private/tmp` without Foundation's `/private`-stripping quirk.
+    static func posixCanonicalPath(_ path: String) -> String {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if realpath(standardized, &buf) != nil {
+            let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        // Leaf does not exist yet: resolve the deepest existing ancestor and re-append trailing components.
+        var tail: [String] = []
+        var cursor = standardized
+        while cursor != "/" && !cursor.isEmpty {
+            let name = (cursor as NSString).lastPathComponent
+            let parent = (cursor as NSString).deletingLastPathComponent
+            if parent == cursor { break }
+            tail.append(name)
+            cursor = parent
+            if realpath(cursor, &buf) != nil {
+                let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                var resolved = String(decoding: bytes, as: UTF8.self)
+                for comp in tail.reversed() {
+                    resolved = (resolved as NSString).appendingPathComponent(comp)
+                }
+                return resolved
+            }
+        }
+        return standardized
+    }
+
+    /// Resolves a tenant-supplied file or working-directory path strictly inside `<leaseRoot>/<leaseId>/work`.
+    /// Rejects `..` traversals, out-of-jail absolute paths (`/etc/passwd`, `/Users/...`), and symlink escapes.
+    func resolveJailedPath(leaseId: String, rawPath: String) throws -> String {
+        let workDir = try leaseWorkDirectory(for: leaseId)
+        let canonicalWorkDir = Self.posixCanonicalPath(workDir)
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !trimmed.contains("\0") else {
+            throw WorkerDaemonError.workspaceJailViolation("Path contains NUL byte")
+        }
+
+        let relativeSubpath: String
+        if trimmed.isEmpty || trimmed == "." || trimmed == "/work" || trimmed == "/work/" {
+            relativeSubpath = ""
+        } else if trimmed.hasPrefix("/work/") {
+            relativeSubpath = String(trimmed.dropFirst("/work/".count))
+        } else if trimmed == canonicalWorkDir || trimmed == workDir {
+            relativeSubpath = ""
+        } else if trimmed.hasPrefix(canonicalWorkDir + "/") {
+            relativeSubpath = String(trimmed.dropFirst(canonicalWorkDir.count + 1))
+        } else if trimmed.hasPrefix(workDir + "/") {
+            relativeSubpath = String(trimmed.dropFirst(workDir.count + 1))
+        } else if trimmed.hasPrefix("/") {
+            throw WorkerDaemonError.workspaceJailViolation(
+                "Absolute path '\(trimmed)' escapes lease workspace jail"
+            )
+        } else {
+            relativeSubpath = trimmed
+        }
+
+        // Reject any `..` traversal component explicitly before touching the filesystem.
+        let components = relativeSubpath.split(separator: "/", omittingEmptySubsequences: true)
+        var cleanComponents: [String] = []
+        for comp in components {
+            let s = String(comp)
+            if s == ".." {
+                throw WorkerDaemonError.workspaceJailViolation(
+                    "Path '\(rawPath)' contains forbidden parent traversal ('..')"
+                )
+            }
+            if s == "." { continue }
+            cleanComponents.append(s)
+        }
+
+        let standardizedPath: String = cleanComponents.reduce(canonicalWorkDir) { partial, comp in
+            (partial as NSString).appendingPathComponent(comp)
+        }
+        guard Self.isPath(standardizedPath, insideDirectory: canonicalWorkDir) else {
+            throw WorkerDaemonError.workspaceJailViolation("Path '\(rawPath)' escapes lease workspace jail")
+        }
+
+        // Walk existing prefix components and ensure NO symlink anywhere along the path resolves outside the jail.
+        var cursorPath = canonicalWorkDir
+        for component in cleanComponents {
+            let nextPath = (cursorPath as NSString).appendingPathComponent(component)
+            var st = stat()
+            if lstat(nextPath, &st) == 0 {
+                let resolved = Self.posixCanonicalPath(nextPath)
+                guard Self.isPath(resolved, insideDirectory: canonicalWorkDir) else {
+                    throw WorkerDaemonError.workspaceJailViolation(
+                        "Symlink or resolved path '\(component)' escapes lease workspace jail"
+                    )
+                }
+            }
+            cursorPath = nextPath
+        }
+
+        return standardizedPath
+    }
+
+    private static func isPath(_ path: String, insideDirectory directory: String) -> Bool {
+        if path == directory { return true }
+        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+        return path.hasPrefix(prefix)
+    }
+
+    // MARK: - Job Handlers
+
+    private func handleStartVM(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
+        let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
+        let leaseId = try Self.validateLeaseID(payload?.leaseId ?? job.leaseId)
+
+        if !activeLeases.contains(leaseId) && activeLeases.count >= maxSlots {
+            return .failed("No available worker slots (\(activeLeases.count)/\(maxSlots) active)")
+        }
+
+        _ = try ensureLeaseDirectories(for: leaseId)
+        activeLeases.insert(leaseId)
+
+        return .completed(.object([
+            "leaseId": .string(leaseId),
+            "started": .bool(true)
+        ]))
+    }
+
+    private func handleWriteFile(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
+        guard let rawPayload = job.payload else {
+            throw WorkerDaemonError.invalidJobPayload("write_file requires payload")
+        }
+        let payload = try rawPayload.decodePayload(WriteFileJobPayload.self)
+        let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
+        _ = try ensureLeaseDirectories(for: leaseId)
+        activeLeases.insert(leaseId)
+
+        guard let data = Data(base64Encoded: payload.dataBase64) else {
+            throw WorkerDaemonError.invalidJobPayload("write_file dataBase64 is not valid base64")
+        }
+
+        let targetPath = try resolveJailedPath(leaseId: leaseId, rawPath: payload.path)
+        let workDir = try leaseWorkDirectory(for: leaseId)
+        let canonicalWorkDir = Self.posixCanonicalPath(workDir)
+        guard targetPath != canonicalWorkDir else {
+            throw WorkerDaemonError.workspaceJailViolation("Cannot overwrite workspace root directory as a file")
+        }
+
+        let parentPath = (targetPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(
+            atPath: parentPath,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        // Re-verify parent & leaf after directory creation to defeat symlink races.
+        let resolvedParent = Self.posixCanonicalPath(parentPath)
+        guard Self.isPath(resolvedParent, insideDirectory: canonicalWorkDir) else {
+            throw WorkerDaemonError.workspaceJailViolation("Parent directory escapes lease workspace jail")
+        }
+
+        var existingStat = stat()
+        if lstat(targetPath, &existingStat) == 0, (existingStat.st_mode & S_IFMT) == S_IFLNK {
+            throw WorkerDaemonError.workspaceJailViolation("Refusing to write through symlink inside lease workspace")
+        }
+
+        let fd = Darwin.open(targetPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw WorkerDaemonError.driverError("Failed to open '\(payload.path)' for write (errno \(errno))")
+        }
+        defer { Darwin.close(fd) }
+
+        let wroteAll: Bool = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return data.isEmpty }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                written += n
+            }
+            return true
+        }
+        guard wroteAll else {
+            throw WorkerDaemonError.driverError("Short write on '\(payload.path)' (errno \(errno))")
+        }
+
+        return .completed(.object([
+            "ok": .bool(true),
+            "bytesWritten": .int(Int64(data.count))
+        ]))
+    }
+
+    private func handleReadFile(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
+        guard let rawPayload = job.payload else {
+            throw WorkerDaemonError.invalidJobPayload("read_file requires payload")
+        }
+        let payload = try rawPayload.decodePayload(ReadFileJobPayload.self)
+        let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
+        _ = try ensureLeaseDirectories(for: leaseId)
+
+        let targetPath = try resolveJailedPath(leaseId: leaseId, rawPath: payload.path)
+        let requestedMax = payload.maxBytes ?? Self.defaultMaxReadBytes
+        let limit = max(1, min(requestedMax > 0 ? requestedMax : Self.defaultMaxReadBytes, Self.hardMaxReadBytes))
+
+        let fd = Darwin.open(targetPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT {
+                return .completed(.object([
+                    "notFound": .bool(true)
+                ]))
+            }
+            if err == ELOOP {
+                throw WorkerDaemonError.workspaceJailViolation("Refusing to follow symlink on read_file")
+            }
+            throw WorkerDaemonError.driverError("Failed to read '\(payload.path)' (errno \(err))")
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw WorkerDaemonError.workspaceJailViolation("Target '\(payload.path)' is not a regular file")
+        }
+
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while data.count < limit {
+            let toRead = min(buf.count, limit - data.count)
+            let n = Darwin.read(fd, &buf, toRead)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw WorkerDaemonError.driverError("Read error on '\(payload.path)' (errno \(errno))")
+            }
+            if n == 0 { break }
+            data.append(buf, count: n)
+        }
+
+        return .completed(.object([
+            "dataBase64": .string(data.base64EncodedString())
+        ]))
+    }
+
+    private func handleExec(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
+        guard let rawPayload = job.payload else {
+            throw WorkerDaemonError.invalidJobPayload("exec requires payload")
+        }
+        let payload = try rawPayload.decodePayload(ExecJobPayload.self)
+        guard let rawExecutable = payload.argv.first, !rawExecutable.isEmpty else {
+            throw WorkerDaemonError.invalidJobPayload("exec argv must be non-empty")
+        }
+        let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
+        let dirs = try ensureLeaseDirectories(for: leaseId)
+        activeLeases.insert(leaseId)
+
+        let cwdPath: String
+        if let rawCwd = payload.cwd, !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            cwdPath = try resolveJailedPath(leaseId: leaseId, rawPath: rawCwd)
+        } else {
+            cwdPath = dirs.work
+        }
+        var cwdStat = stat()
+        guard stat(cwdPath, &cwdStat) == 0, (cwdStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw WorkerDaemonError.workspaceJailViolation("exec cwd does not exist as a directory inside lease workspace")
+        }
+
+        let executablePath = try resolveExecutablePath(rawExecutable, leaseId: leaseId, insideWorkDir: dirs.work)
+        let execArgs = Array(payload.argv.dropFirst())
+        let timeoutSeconds = max(
+            1,
+            min(payload.timeoutSeconds ?? Self.defaultExecTimeoutSeconds, Self.maxExecTimeoutSeconds)
+        )
+
+        let useNestedSeatbelt = enforceSeatbeltOnExec && !WorkerSandbox.isCurrentProcessSandboxed()
+        var tempProfileURL: URL?
+        defer {
+            if let tempProfileURL {
+                try? FileManager.default.removeItem(at: tempProfileURL)
+            }
+        }
+
+        let process = Process()
+        if useNestedSeatbelt {
+            guard FileManager.default.isExecutableFile(atPath: WorkerSandbox.sandboxExecPath) else {
+                throw WorkerSandboxError.sandboxExecUnavailable
+            }
+            let profile = try Self.generateLeaseExecSeatbeltProfile(
+                leaseDir: dirs.base,
+                executablePath: executablePath
+            )
+            let profileFile = URL(fileURLWithPath: dirs.tmp, isDirectory: true)
+                .appendingPathComponent(".seatbelt-\(UUID().uuidString).sb")
+            try profile.write(to: profileFile, atomically: true, encoding: .utf8)
+            _ = Darwin.chmod(profileFile.path, 0o600)
+            tempProfileURL = profileFile
+
+            process.executableURL = URL(fileURLWithPath: WorkerSandbox.sandboxExecPath)
+            process.arguments = ["-f", profileFile.path, executablePath] + execArgs
+        } else {
+            process.executableURL = URL(fileURLWithPath: executablePath)
+            process.arguments = execArgs
+        }
+
+        process.currentDirectoryURL = URL(fileURLWithPath: cwdPath, isDirectory: true)
+        process.environment = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": dirs.base,
+            "TMPDIR": dirs.tmp,
+            "PWD": cwdPath,
+            "LC_ALL": "C"
+        ]
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+
+        let startClock = ContinuousClock.now
+        try process.run()
+
+        let stdoutBox = BoundedOutputBox(limit: Self.maxExecOutputBytes)
+        let stderrBox = BoundedOutputBox(limit: Self.maxExecOutputBytes)
+        let ioGroup = DispatchGroup()
+
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        let stderrHandle = stderrPipe.fileHandleForReading
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutBox.drain(handle: stdoutHandle)
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBox.drain(handle: stderrHandle)
+            ioGroup.leave()
+        }
+
+        var timedOut = false
+        if finished.wait(timeout: .now() + .seconds(timeoutSeconds)) == .timedOut {
+            timedOut = true
+            process.terminate()
+            if finished.wait(timeout: .now() + .seconds(1)) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + .seconds(1))
+            }
+        }
+        _ = ioGroup.wait(timeout: .now() + .seconds(2))
+
+        let elapsed = startClock.duration(to: ContinuousClock.now)
+        let durationMs = Int64(elapsed.components.seconds) * 1000
+            + Int64(elapsed.components.attoseconds / 1_000_000_000_000_000)
+
+        let stdoutSnap = stdoutBox.snapshot()
+        let stderrSnap = stderrBox.snapshot()
+        let exitCode: Int64 = timedOut ? 124 : Int64(process.terminationStatus)
+
+        return .completed(.object([
+            "exitCode": .int(exitCode),
+            "stdout": .string(String(decoding: stdoutSnap.data, as: UTF8.self)),
+            "stderr": .string(String(decoding: stderrSnap.data, as: UTF8.self)),
+            "durationMs": .int(max(0, durationMs)),
+            "timedOut": .bool(timedOut),
+            "stdoutTruncated": .bool(stdoutSnap.truncated),
+            "stderrTruncated": .bool(stderrSnap.truncated)
+        ]))
+    }
+
+    private func handleStopOrDeleteVM(_ job: MacComputeJobView, wipeWorkspace: Bool) throws -> WorkerJobOutcome {
+        let payload = try job.payload?.decodePayload(LifecycleVMJobPayload.self)
+        let leaseId = try Self.validateLeaseID(payload?.leaseId ?? job.leaseId)
+
+        activeLeases.remove(leaseId)
+        if wipeWorkspace {
+            let baseDir = try leaseBaseDirectory(for: leaseId)
+            if FileManager.default.fileExists(atPath: baseDir) {
+                try FileManager.default.removeItem(atPath: baseDir)
+            }
+        }
+
+        return .completed(.object([
+            "ok": .bool(true),
+            "leaseId": .string(leaseId)
+        ]))
+    }
+
+    // MARK: - Executable Resolution & Per-Lease Seatbelt Profile
+
+    private func resolveExecutablePath(_ raw: String, leaseId: String, insideWorkDir workDir: String) throws -> String {
+        guard !raw.contains("\0") else {
+            throw WorkerDaemonError.workspaceJailViolation("Executable path contains NUL byte")
+        }
+        if raw.hasPrefix("/work/") || raw.hasPrefix("./") {
+            let jailed = try resolveJailedPath(leaseId: leaseId, rawPath: raw)
+            guard FileManager.default.isExecutableFile(atPath: jailed) else {
+                throw WorkerDaemonError.driverError("Executable '\(raw)' not found or not executable inside lease workspace")
+            }
+            return jailed
+        }
+        if raw.hasPrefix("/") {
+            let canon = WorkerSandbox.canonicalPath(raw)
+            if canon == "/Users" || canon.hasPrefix("/Users/") ||
+                canon == "/Volumes" || canon.hasPrefix("/Volumes/") {
+                throw WorkerDaemonError.workspaceJailViolation("Refusing to execute binary inside /Users or /Volumes")
+            }
+            return raw
+        }
+        if raw.contains("/") {
+            throw WorkerDaemonError.workspaceJailViolation("Relative executable path '\(raw)' is not permitted")
+        }
+        for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let candidate = "\(dir)/\(raw)"
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        let workCandidate = (workDir as NSString).appendingPathComponent(raw)
+        if FileManager.default.isExecutableFile(atPath: workCandidate) {
+            return workCandidate
+        }
+        throw WorkerDaemonError.driverError("Executable '\(raw)' not found in standard system PATH")
+    }
+
+    /// Generates a zero-network, single-lease Seatbelt `.sb` profile for `exec` jobs:
+    /// - `(deny default)` + `(deny network*)`
+    /// - Read/write strictly inside this single lease directory (`leaseDir`) and `/dev/null`
+    /// - Explicit denies on `/Users`, `/Volumes`, `/Applications`, `LaunchAgents`/`LaunchDaemons`
+    static func generateLeaseExecSeatbeltProfile(leaseDir: String, executablePath: String) throws -> String {
+        try WorkerSandbox.validateSandboxPath(leaseDir, label: "leaseDir", forbidUserHomes: true)
+        let canonLease = posixCanonicalPath(leaseDir)
+        let rawLease = URL(fileURLWithPath: leaseDir).standardizedFileURL.path
+        let canonExec = posixCanonicalPath(executablePath)
+
+        var ancestors: [String] = []
+        var cursor = URL(fileURLWithPath: canonLease).deletingLastPathComponent().path
+        while cursor != "/" && !cursor.isEmpty {
+            if cursor != "/Users" && !cursor.hasPrefix("/Users/") &&
+                cursor != "/Volumes" && !cursor.hasPrefix("/Volumes/") {
+                ancestors.append(cursor)
+            }
+            let next = URL(fileURLWithPath: cursor).deletingLastPathComponent().path
+            if next == cursor { break }
+            cursor = next
+        }
+
+        let staticMetadata = [
+            "/", "/private", "/private/var", "/var", "/private/tmp", "/tmp",
+            "/System", "/System/Cryptexes", "/System/Volumes", "/System/Volumes/Preboot",
+            "/System/Volumes/Preboot/Cryptexes", "/usr", "/Library"
+        ]
+        let staticSet = Set(staticMetadata)
+
+        var lines: [String] = [
+            ";; mac-runner per-lease exec Seatbelt profile",
+            "(version 1)",
+            "(deny default)",
+            "(allow process-fork)",
+            "(allow signal (target self))",
+            "(allow sysctl-read)",
+            "(allow process-info-pidinfo (target self))",
+            "(allow process-exec",
+            "    (subpath \"/bin\")",
+            "    (subpath \"/usr/bin\")",
+            "    (subpath \"/usr/libexec\")",
+            "    (subpath \"/System/Library\")",
+            "    (literal \"\(canonExec)\")",
+            "    (subpath \"\(canonLease)\")",
+            ")",
+            "(allow file-read-metadata"
+        ]
+        for item in staticMetadata {
+            lines.append("    (literal \"\(item)\")")
+        }
+        for item in Set(ancestors).sorted() where !staticSet.contains(item) {
+            lines.append("    (literal \"\(item)\")")
+        }
+        lines.append(")")
+        lines.append("""
+        (allow file-read*
+            (literal "/")
+            (subpath "/System/Library")
+            (subpath "/System/Cryptexes")
+            (subpath "/System/Volumes/Preboot/Cryptexes")
+            (subpath "/usr/lib")
+            (subpath "/usr/share")
+            (subpath "/bin")
+            (subpath "/usr/bin")
+            (subpath "/usr/libexec")
+            (subpath "/Library/Apple")
+            (subpath "/private/var/db/timezone")
+            (literal "/dev/null")
+            (literal "/dev/zero")
+            (literal "/dev/random")
+            (literal "/dev/urandom")
+            (literal "/dev/dtracehelper")
+            (literal "/private/etc/localtime")
+            (literal "/private/var/select/sh")
+            (literal "\(canonExec)")
+        )
+        (allow file-map-executable
+            (subpath "/System/Library")
+            (subpath "/System/Cryptexes")
+            (subpath "/System/Volumes/Preboot/Cryptexes")
+            (subpath "/usr/lib")
+            (subpath "/Library/Apple")
+            (subpath "/bin")
+            (subpath "/usr/bin")
+            (subpath "/usr/libexec")
+            (literal "\(canonExec)")
+        )
+        (allow file-read* file-write*
+            (subpath "\(canonLease)")
+        """)
+        if canonLease != rawLease {
+            lines.append("    (subpath \"\(rawLease)\")")
+        }
+        lines.append(")")
+        lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))")
+        lines.append("(deny network*)")
+        lines.append("(deny file-read* file-write* (subpath \"/Users\"))")
+        lines.append("(deny file-read-metadata (subpath \"/Users\"))")
+        lines.append("(deny file-read* file-write* (subpath \"/Volumes\"))")
+        lines.append("(deny file-write* (subpath \"/Applications\"))")
+        lines.append("(deny file-write* (subpath \"/Library/LaunchDaemons\"))")
+        lines.append("(deny file-write* (subpath \"/Library/LaunchAgents\"))")
+        return lines.joined(separator: "\n") + "\n"
+    }
+}
+
+private final class BoundedOutputBox: @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var truncated = false
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    func drain(handle: FileHandle) {
+        while true {
+            let chunk = handle.availableData
+            if chunk.isEmpty { break }
+            lock.lock()
+            let remaining = limit - data.count
+            if remaining > 0 {
+                if chunk.count <= remaining {
+                    data.append(chunk)
+                } else {
+                    data.append(chunk.prefix(remaining))
+                    truncated = true
+                }
+            } else {
+                truncated = true
+            }
+            lock.unlock()
+        }
+    }
+
+    func snapshot() -> (data: Data, truncated: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (data, truncated)
+    }
+}
+
+/// Virtualization.framework driver bridge for `mac-runner worker --driver virtualization`.
+/// Enforces strict userspace networking and fail-closed admission if no macOS base image is configured.
+actor VirtualizationWorkerExecutor: WorkerJobExecuting {
+    private let vmManager: MacOSVMManager
+    private let baseImagePath: String?
+    private let hardwareModelPath: String?
+    private let auxiliaryStoragePath: String?
+    private var leaseToVMID: [String: UUID] = [:]
+
+    init(
+        maxSlots: Int = 2,
+        baseImagePath: String? = nil,
+        hardwareModelPath: String? = nil,
+        auxiliaryStoragePath: String? = nil
+    ) {
+        self.vmManager = MacOSVMManager(maxConcurrentVMs: maxSlots)
+        self.baseImagePath = baseImagePath
+        self.hardwareModelPath = hardwareModelPath
+        self.auxiliaryStoragePath = auxiliaryStoragePath
+    }
+
+    var activeLeaseCount: Int {
+        leaseToVMID.count
+    }
+
+    func execute(job: MacComputeJobView) async -> WorkerJobOutcome {
+        switch job.kind {
+        case "start_vm":
+            guard let baseImagePath, !baseImagePath.isEmpty else {
+                return .failed(
+                    "Virtualization driver requires a provisioned macOS base image (or launch with --driver sandboxed-workspace for workspace-isolated execution)"
+                )
+            }
+            do {
+                let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
+                let leaseId = try SandboxedWorkspaceExecutor.validateLeaseID(payload?.leaseId ?? job.leaseId)
+                let vcpus = max(MacOSVMConstants.minimumVCPUs, payload?.vcpu ?? MacOSVMConstants.defaultVCPUs)
+                let memBytes = UInt64(max(2, payload?.memoryGib ?? 4)) * 1_073_741_824
+                let profile = VMProfile(
+                    name: "lease-\(leaseId.prefix(16))",
+                    baseImagePath: baseImagePath,
+                    auxiliaryStorageTemplatePath: auxiliaryStoragePath,
+                    hardwareModelPath: hardwareModelPath,
+                    quota: VMQuota(vcpus: vcpus, memoryBytes: memBytes, diskBytes: HostGuardrailPolicy.defaultMaxDiskBytesPerVM),
+                    securityPolicy: .tier2Confidential
+                )
+                let created = try await vmManager.createVM(profile: profile, leaseID: UUID(uuidString: leaseId))
+                _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
+                leaseToVMID[leaseId] = created.id
+                return .completed(.object([
+                    "leaseId": .string(leaseId),
+                    "started": .bool(true)
+                ]))
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+
+        case "stop_vm", "delete_vm":
+            do {
+                let payload = try job.payload?.decodePayload(LifecycleVMJobPayload.self)
+                let leaseId = try SandboxedWorkspaceExecutor.validateLeaseID(payload?.leaseId ?? job.leaseId)
+                if let vmID = leaseToVMID.removeValue(forKey: leaseId) {
+                    try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+                }
+                return .completed(.object(["ok": .bool(true)]))
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+
+        case "exec", "write_file", "read_file":
+            return .failed(
+                "Guest agent RPC for '\(job.kind)' inside Virtualization.framework VMs requires guest vsock session; use --driver sandboxed-workspace for direct host-sandboxed job execution"
+            )
+
+        default:
+            return .failed("Unsupported job kind '\(job.kind)'")
+        }
+    }
+
+    func cleanupAllLeases() async {
+        let vmIDs = Array(leaseToVMID.values)
+        leaseToVMID.removeAll()
+        for vmID in vmIDs {
+            try? await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+        }
+    }
+}
+
+// MARK: - Live Worker Daemon
+
+/// Live Ditto Mac Compute worker daemon (`mac-runner worker`).
+///
+/// Lifecycle:
+/// 1. Validates `egressPolicy` (`ditto_relay` only; fail-closed rejects `direct_residential`).
+/// 2. Requests single-use challenge (`POST /api/v5/mac-compute/challenge`), signs fresh
+///    `HardwareAttestation` + `HostSecurityPosture`, and enrolls (`POST /api/v5/mac-compute/enroll`)
+///    in `owner_only` mode by default with explicit `mac-compute-v1` consent + all 4 risk IDs.
+/// 3. Activates node if registered, mints short-lived HS256 egress session
+///    (`POST /api/v5/mac-compute/nodes/{node_id}/egress-session`), authenticates
+///    `DittoEgressRelayClient.connectAndAuthenticate`, verifies `ping()`, attaches to
+///    `UserspaceNetworkBridge` (fail-closed if unreachable/rejected), and auto-renews before expiry.
+/// 4. Writes `--ready-file` JSON snapshot once enrolled & relay-authenticated.
+/// 5. Sends periodic heartbeats and polls `/api/v5/mac-compute/nodes/{node_id}/jobs/poll`,
+///    executing all 6 Compute Router job kinds and reporting completions.
+/// 6. Gracefully drains (`POST /api/v5/mac-compute/nodes/{node_id}/drain`) and disconnects
+///    the bridge + relay cleanly on `SIGINT`/`SIGTERM` or `requestStop()`.
+actor WorkerDaemon {
+    let config: WorkerDaemonConfig
+    private let backend: MacComputeBackendClient
+    private let attestationService: HardwareAttestationService
+    private let executor: any WorkerJobExecuting
+    private let logger: @Sendable (String) -> Void
+
+    private var nodeId: String?
+    private var bridge: UserspaceNetworkBridge?
+    private var relayClient: DittoEgressRelayClient?
+    private var relayExpiresAt: Date?
+    private var relayRenewAt: Date?
+    private var relayEgressIp: String?
+    private var lastRelayRTTMs: Int?
+    private var lastHeartbeatAt: Date?
+    private var stopRequested = false
+    private var drained = false
+    private var readyStatus: WorkerReadyStatus?
+
+    init(
+        config: WorkerDaemonConfig,
+        executor: (any WorkerJobExecuting)? = nil,
+        attestationService: HardwareAttestationService? = nil,
+        logger: @escaping @Sendable (String) -> Void = { line in
+            if let data = (line + "\n").data(using: .utf8) {
+                FileHandle.standardError.write(data)
+            }
+        }
+    ) throws {
+        try config.egressPolicy.validateForCurrentRuntime()
+        guard !config.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw WorkerDaemonError.missingAPIToken
+        }
+
+        self.config = config
+        self.backend = MacComputeBackendClient(baseURL: config.backendURL, apiToken: config.apiToken)
+
+        let attestDir = config.attestationStorageDirectory
+            ?? URL(fileURLWithPath: config.leaseRoot, isDirectory: true)
+                .appendingPathComponent(".attestation", isDirectory: true)
+        self.attestationService = attestationService ?? HardwareAttestationService(
+            storageDirectory: attestDir,
+            forceSoftwareFallback: config.allowDevAttestation
+        )
+
+        if let executor {
+            self.executor = executor
+        } else {
+            switch config.driver {
+            case .sandboxedWorkspace:
+                self.executor = try SandboxedWorkspaceExecutor(
+                    leaseRoot: config.leaseRoot,
+                    maxSlots: config.maxSlots,
+                    enforceSeatbeltOnExec: true
+                )
+            case .virtualization:
+                self.executor = VirtualizationWorkerExecutor(maxSlots: config.maxSlots)
+            }
+        }
+
+        self.logger = logger
+    }
+
+    var currentNodeId: String? { nodeId }
+    var currentReadyStatus: WorkerReadyStatus? { readyStatus }
+    var isRelayConnected: Bool { bridge?.isRelayConfiguredAndConnected == true }
+
+    func requestStop() {
+        stopRequested = true
+    }
+
+    /// Runs the full worker lifecycle (enroll → relay auth → ready → heartbeat + job poll loop → graceful drain).
+    @discardableResult
+    func run() async throws -> WorkerReadyStatus {
+        // 1. Validate fail-closed egress policy before any network activity.
+        try config.egressPolicy.validateForCurrentRuntime()
+
+        // Ensure lease root exists with 0700 permissions.
+        try FileManager.default.createDirectory(
+            atPath: config.leaseRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        // 2. Request fresh single-use attestation challenge from backend.
+        let challengeResp = try await backend.requestChallenge()
+        let challenge = challengeResp.challenge.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !challenge.isEmpty else {
+            throw WorkerDaemonError.decodingError(path: "/api/v5/mac-compute/challenge", detail: "Empty challenge")
+        }
+
+        // 3. Collect live capabilities + HostSecurityVerifier posture and sign AttestationReport.
+        let (capabilities, posture, report) = try buildAttestation(challenge: challenge, activeSlots: 0)
+
+        let enrollReq = MacComputeEnrollRequest(
+            challenge: challenge,
+            accessPolicy: config.accessPolicy.rawValue,
+            egressPolicy: config.egressPolicy.rawValue,
+            userspaceNetworkIsolated: posture.userspaceNetworkIsolated,
+            egressRelayEnforced: posture.egressRelayEnforced,
+            seatbeltSandboxActive: posture.seatbeltSandboxActive,
+            unprivilegedWorkerUser: posture.unprivilegedWorkerUser,
+            consent: MacComputeConsentInput.standard(),
+            hardware: MacComputeHardwareInfo.from(
+                capabilities: capabilities,
+                maxSlots: config.maxSlots,
+                activeSlots: 0
+            ),
+            attestation: report
+        )
+
+        let enrollResp = try await backend.enroll(enrollReq)
+        let enrolledNodeId = enrollResp.node.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !enrolledNodeId.isEmpty else {
+            throw WorkerDaemonError.decodingError(path: "/api/v5/mac-compute/enroll", detail: "Empty node.id")
+        }
+        self.nodeId = enrolledNodeId
+        logger("[mac-runner worker] enrolled nodeId=\(enrolledNodeId) accessPolicy=\(enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue)")
+
+        // If backend starts newly enrolled nodes in `registered` status, send an immediate
+        // activation heartbeat so `/egress-session` and `/jobs/poll` see `status == "active"`.
+        if enrollResp.node.status?.lowercased() != "active" {
+            try await sendHeartbeat(nodeId: enrolledNodeId, posture: posture)
+        }
+
+        // 4. Bootstrap authenticated Ditto Egress Relay session + verify ping() (fail-closed!).
+        do {
+            try await establishAuthenticatedRelaySession(nodeId: enrolledNodeId)
+        } catch {
+            // Clean up any partial state and fail closed.
+            await teardownTransport()
+            throw error
+        }
+
+        let effectiveAccessPolicy = enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue
+        let effectiveEgressPolicy = enrollResp.node.egressPolicy ?? config.egressPolicy.rawValue
+        let ready = WorkerReadyStatus(
+            nodeId: enrolledNodeId,
+            accessPolicy: effectiveAccessPolicy,
+            egressPolicy: effectiveEgressPolicy,
+            relayConnected: bridge?.isRelayConfiguredAndConnected == true,
+            relayEgressIp: relayEgressIp,
+            sandboxed: WorkerSandbox.isCurrentProcessSandboxed(),
+            pid: getpid()
+        )
+        self.readyStatus = ready
+
+        if let readyFilePath = config.readyFilePath {
+            try writeReadyFile(ready, to: readyFilePath)
+        }
+
+        // Emit an initial active heartbeat carrying the live relay RTT.
+        try? await sendHeartbeat(nodeId: enrolledNodeId, posture: posture)
+
+        // Optional one-shot self-test mode: verify relay + write ready file + drain cleanly.
+        if config.selfTestRelay {
+            await shutdown(reason: "self_test_complete")
+            return ready
+        }
+
+        // 5. Main poll + heartbeat + relay-renewal loop.
+        let pollNs = UInt64(config.pollIntervalMs) * 1_000_000
+        while !stopRequested && !Task.isCancelled {
+            // Auto-renew egress relay session before expiry (or reconnect if dropped).
+            if shouldRenewRelaySession() {
+                do {
+                    try await establishAuthenticatedRelaySession(nodeId: enrolledNodeId)
+                } catch {
+                    // Fail closed: drop active relay attachment so bridge drops guest frames until re-authed.
+                    logger("[mac-runner worker] egress relay renewal failed (fail-closed): \(error.localizedDescription)")
+                    bridge?.attachRelay(nil)
+                    relayClient?.disconnect()
+                    relayClient = nil
+                }
+            }
+
+            // Periodic heartbeat.
+            if shouldSendHeartbeat() {
+                let currentPosture = collectLivePosture()
+                do {
+                    try await sendHeartbeat(nodeId: enrolledNodeId, posture: currentPosture)
+                } catch {
+                    logger("[mac-runner worker] heartbeat warning: \(error.localizedDescription)")
+                }
+            }
+
+            // Poll next queued job only while relay is connected (fail-closed).
+            if bridge?.isRelayConfiguredAndConnected == true {
+                do {
+                    if let job = try await backend.pollJob(nodeId: enrolledNodeId) {
+                        let outcome = await executor.execute(job: job)
+                        let completeReq = MacComputeCompleteJobRequest(
+                            status: outcome.status,
+                            error: outcome.error,
+                            result: outcome.result
+                        )
+                        try await backend.completeJob(
+                            nodeId: enrolledNodeId,
+                            jobId: job.id,
+                            request: completeReq
+                        )
+                        // Immediately check for another queued job without waiting a full poll interval.
+                        continue
+                    }
+                } catch {
+                    logger("[mac-runner worker] poll/complete warning: \(error.localizedDescription)")
+                }
+            }
+
+            try? await Task.sleep(nanoseconds: pollNs)
+        }
+
+        // 6. Graceful shutdown: drain node + disconnect bridge & relay cleanly.
+        await shutdown(reason: "worker_shutdown")
+        return ready
+    }
+
+    /// Gracefully drains the enrolled node on the backend and disconnects the userspace bridge & relay.
+    func shutdown(reason: String = "worker_shutdown") async {
+        stopRequested = true
+        if !drained, let activeNodeId = nodeId {
+            drained = true
+            do {
+                _ = try await backend.drain(nodeId: activeNodeId, reason: reason)
+                logger("[mac-runner worker] drained nodeId=\(activeNodeId) reason=\(reason)")
+            } catch {
+                logger("[mac-runner worker] drain warning for nodeId=\(activeNodeId): \(error.localizedDescription)")
+            }
+        }
+        await executor.cleanupAllLeases()
+        await teardownTransport()
+    }
+
+    // MARK: - Attestation & Posture
+
+    private func collectLivePosture() -> HostSecurityPosture {
+        let policy = VMNetworkPolicy(
+            mode: .egressTunnel,
+            egressTunnel: .defaultDittoRelay,
+            useUserspaceBridge: true,
+            egressPolicy: config.egressPolicy
+        )
+        return HostSecurityVerifier.collectPosture(
+            attestationService: attestationService,
+            enforceDenyAttach: false,
+            vmLockdownCompliant: true,
+            networkPolicy: policy
+        )
+    }
+
+    private func buildAttestation(
+        challenge: String,
+        activeSlots: Int
+    ) throws -> (HostCapabilities, HostSecurityPosture, AttestationReport) {
+        let capabilities = HardwareProbeService.collectCapabilities(
+            activeVMSlots: activeSlots,
+            configuredMaxVMSlots: config.maxSlots,
+            operatingMode: .dedicated
+        )
+        let posture = collectLivePosture()
+        let report = try attestationService.attest(
+            capabilities: capabilities,
+            benchmark: nil,
+            challengeNonce: challenge,
+            hostSecurityPosture: posture,
+            securityTier: posture.highestEligibleTier,
+            devOverride: config.allowDevAttestation
+        )
+        return (capabilities, posture, report)
+    }
+
+    // MARK: - Egress Relay Session & Renewal
+
+    private func shouldRenewRelaySession(now: Date = Date()) -> Bool {
+        guard let client = relayClient, client.isConnected, client.isAuthenticated else {
+            return true
+        }
+        guard let renewAt = relayRenewAt else {
+            return true
+        }
+        return now >= renewAt
+    }
+
+    private func establishAuthenticatedRelaySession(nodeId: String) async throws {
+        let session = try await backend.createEgressSession(nodeId: nodeId)
+        let normalizedEndpoint: String
+        do {
+            normalizedEndpoint = try DittoEgressRelayClient.normalizeEndpoint(session.relayEndpoint)
+        } catch {
+            throw WorkerDaemonError.egressSessionUnavailable("Invalid relayEndpoint '\(session.relayEndpoint)'")
+        }
+
+        let client = DittoEgressRelayClient(endpoint: normalizedEndpoint)
+        let authResult: EgressRelayAuthResult
+        let pong: EgressRelayPong
+        let rttMs: Int
+
+        do {
+            authResult = try client.connectAndAuthenticate(
+                sessionToken: session.sessionToken,
+                timeoutSeconds: config.relayTimeoutSeconds
+            )
+            let pingStart = ContinuousClock.now
+            pong = try client.ping()
+            let pingElapsed = pingStart.duration(to: ContinuousClock.now)
+            rttMs = max(
+                1,
+                Int(pingElapsed.components.seconds) * 1000
+                    + Int(pingElapsed.components.attoseconds / 1_000_000_000_000_000)
+            )
+        } catch {
+            client.disconnect()
+            throw WorkerDaemonError.relayHandshakeFailed(error.localizedDescription)
+        }
+
+        if let existingBridge = self.bridge {
+            existingBridge.attachRelay(client)
+        } else {
+            let newBridge = try UserspaceNetworkBridge(
+                config: UserspaceNetworkBridgeConfig(egressPolicy: config.egressPolicy),
+                relay: client
+            )
+            try newBridge.start()
+            self.bridge = newBridge
+        }
+
+        self.relayClient = client
+        let now = Date()
+        let sessionExpiry = session.parsedExpiryDate(now: now)
+        let authExpiry = authResult.expiresAt > 0
+            ? Date(timeIntervalSince1970: TimeInterval(authResult.expiresAt))
+            : sessionExpiry
+        let effectiveExpiry = min(sessionExpiry, authExpiry)
+        let remaining = effectiveExpiry.timeIntervalSince(now)
+        let renewMargin = min(60.0, max(1.0, remaining * 0.2))
+        self.relayExpiresAt = effectiveExpiry
+        self.relayRenewAt = effectiveExpiry.addingTimeInterval(-renewMargin)
+        self.relayEgressIp = pong.egressIp ?? authResult.egressIp
+        self.lastRelayRTTMs = rttMs
+
+        logger("[mac-runner worker] relay authenticated endpoint=\(normalizedEndpoint) egressIp=\(relayEgressIp ?? "unknown") rttMs=\(rttMs)")
+    }
+
+    private func teardownTransport() async {
+        if let activeBridge = bridge {
+            activeBridge.stop()
+            bridge = nil
+        }
+        if let activeRelay = relayClient {
+            activeRelay.disconnect()
+            relayClient = nil
+        }
+    }
+
+    // MARK: - Heartbeat
+
+    private func shouldSendHeartbeat(now: Date = Date()) -> Bool {
+        guard let last = lastHeartbeatAt else { return true }
+        return now.timeIntervalSince(last) >= TimeInterval(config.heartbeatIntervalSec)
+    }
+
+    private func sendHeartbeat(nodeId: String, posture: HostSecurityPosture) async throws {
+        let activeSlots = await executor.activeLeaseCount
+        let availableSlots = max(0, config.maxSlots - activeSlots)
+        let capabilities = HardwareProbeService.collectCapabilities(
+            activeVMSlots: activeSlots,
+            configuredMaxVMSlots: config.maxSlots,
+            operatingMode: .dedicated
+        )
+        let req = MacComputeHeartbeatRequest(
+            nodeId: nodeId,
+            status: "active",
+            maxVmSlots: config.maxSlots,
+            activeVmSlots: activeSlots,
+            availableVmSlots: availableSlots,
+            networkRttMs: lastRelayRTTMs,
+            userspaceNetworkIsolated: posture.userspaceNetworkIsolated,
+            egressRelayEnforced: posture.egressRelayEnforced,
+            seatbeltSandboxActive: posture.seatbeltSandboxActive,
+            unprivilegedWorkerUser: posture.unprivilegedWorkerUser,
+            accessPolicy: config.accessPolicy.rawValue,
+            egressPolicy: config.egressPolicy.rawValue,
+            hardware: MacComputeHardwareInfo.from(
+                capabilities: capabilities,
+                maxSlots: config.maxSlots,
+                activeSlots: activeSlots
+            ),
+            challenge: nil,
+            attestation: nil
+        )
+        try await backend.heartbeat(req)
+        lastHeartbeatAt = Date()
+    }
+
+    // MARK: - Ready File
+
+    private func writeReadyFile(_ status: WorkerReadyStatus, to path: String) throws {
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(status)
+        try data.write(to: url, options: .atomic)
+    }
+}

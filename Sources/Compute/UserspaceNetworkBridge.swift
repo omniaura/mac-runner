@@ -568,6 +568,8 @@ enum EgressRelayError: LocalizedError, Equatable {
     case relayUnconfigured
     case relayDisconnected(String)
     case relayUnreachable(endpoint: String, reason: String)
+    case authenticationFailed(String)
+    case protocolError(String)
     case socketPairCreationFailed(Int32)
 
     var errorDescription: String? {
@@ -578,9 +580,46 @@ enum EgressRelayError: LocalizedError, Equatable {
             return "Ditto Egress Relay '\(endpoint)' is disconnected (fail-closed)"
         case .relayUnreachable(let endpoint, let reason):
             return "Ditto Egress Relay '\(endpoint)' unreachable: \(reason)"
+        case .authenticationFailed(let reason):
+            return "Ditto Egress Relay authentication failed (fail-closed): \(reason)"
+        case .protocolError(let reason):
+            return "Ditto Egress Relay protocol error: \(reason)"
         case .socketPairCreationFailed(let code):
             return "Failed to create AF_UNIX SOCK_DGRAM socketpair (errno \(code))"
         }
+    }
+}
+
+/// Result returned by `DittoEgressRelayClient.connectAndAuthenticate` on a valid `auth_ok` handshake.
+struct EgressRelayAuthResult: Codable, Sendable, Equatable {
+    var nodeId: String
+    var expiresAt: Int64
+    var egressIp: String?
+
+    init(nodeId: String, expiresAt: Int64, egressIp: String? = nil) {
+        self.nodeId = nodeId
+        self.expiresAt = expiresAt
+        self.egressIp = egressIp
+    }
+}
+
+/// Health and counter telemetry returned by `DittoEgressRelayClient.ping()` on a `pong` frame.
+struct EgressRelayPong: Codable, Sendable, Equatable {
+    var nodeId: String
+    var forwardedFrames: UInt64
+    var droppedFrames: UInt64
+    var egressIp: String?
+
+    init(
+        nodeId: String,
+        forwardedFrames: UInt64,
+        droppedFrames: UInt64,
+        egressIp: String? = nil
+    ) {
+        self.nodeId = nodeId
+        self.forwardedFrames = forwardedFrames
+        self.droppedFrames = droppedFrames
+        self.egressIp = egressIp
     }
 }
 
@@ -596,8 +635,10 @@ protocol EgressRelayTransport: Sendable {
 }
 
 /// POSIX length-prefixed framed TCP client for connecting to a Ditto Egress Relay endpoint.
-/// Fails closed if the endpoint cannot be connected or drops mid-session.
+/// Fails closed if the endpoint cannot be connected, fails HS256 JWT authentication, or drops mid-session.
 final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
+    static let maxFrameLength = 65_536
+
     /// Reference-counted POSIX socket wrapper ensuring `close(fd)` never races with in-flight
     /// `read`/`write` syscalls and stale failures can never tear down a replacement connection.
     private final class RelayConnection {
@@ -680,10 +721,29 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
     private let readLock = NSLock()
     private var connection: RelayConnection?
     private let frameAssemblyTimeoutSeconds: TimeInterval
+    private var authenticated: Bool = false
+    private var storedSessionToken: String?
+    private var lastAuthResult: EgressRelayAuthResult?
 
-    init(endpoint: String, frameAssemblyTimeoutSeconds: TimeInterval = 10.0) {
+    init(endpoint: String, frameAssemblyTimeoutSeconds: TimeInterval = 10.0, sessionToken: String? = nil) {
         self.endpoint = endpoint
         self.frameAssemblyTimeoutSeconds = max(0.25, frameAssemblyTimeoutSeconds)
+        self.storedSessionToken = sessionToken
+    }
+
+    /// Optional HS256 session JWT used for authenticated relay sessions.
+    /// Never logged or included in error descriptions.
+    var sessionToken: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedSessionToken
+        }
+        set {
+            lock.lock()
+            storedSessionToken = newValue
+            lock.unlock()
+        }
     }
 
     var isConnected: Bool {
@@ -693,18 +753,51 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         return current?.isOpen == true
     }
 
+    var isAuthenticated: Bool {
+        lock.lock()
+        let current = connection
+        let auth = authenticated
+        lock.unlock()
+        return current?.isOpen == true && auth
+    }
+
+    var authResult: EgressRelayAuthResult? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastAuthResult
+    }
+
+    /// Normalizes a relay endpoint string (accepting `tcp://host:port`, `tls://host:port`,
+    /// or bare `host:port` / `[ipv6]:port`) into a validated `host:port` address.
+    static func normalizeEndpoint(_ raw: String) throws -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["tcp://", "tls://"] {
+            if trimmed.lowercased().hasPrefix(prefix) {
+                trimmed = String(trimmed.dropFirst(prefix.count))
+                break
+            }
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard EgressTunnelConfig.isValidEndpoint(trimmed) else {
+            throw EgressRelayError.relayUnreachable(endpoint: raw, reason: "Invalid endpoint syntax")
+        }
+        return trimmed
+    }
+
     /// Establishes a non-blocking, strictly timeout-bounded TCP connection to the configured
     /// `host:port` Ditto Egress Relay so black-holed endpoints never stall the VM driver actor.
     func connect(timeoutSeconds: Int = 5) throws {
-        guard EgressTunnelConfig.isValidEndpoint(endpoint),
-              let lastColon = endpoint.lastIndex(of: ":") else {
+        let normalized = try Self.normalizeEndpoint(endpoint)
+        guard let lastColon = normalized.lastIndex(of: ":") else {
             throw EgressRelayError.relayUnreachable(endpoint: endpoint, reason: "Invalid endpoint syntax")
         }
-        var host = String(endpoint[..<lastColon])
+        var host = String(normalized[..<lastColon])
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
         }
-        let port = String(endpoint[endpoint.index(after: lastColon)...])
+        let port = String(normalized[normalized.index(after: lastColon)...])
 
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
@@ -769,6 +862,8 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         lock.lock()
         let previous = connection
         connection = newConnection
+        authenticated = false
+        lastAuthResult = nil
         lock.unlock()
         previous?.close()
     }
@@ -818,9 +913,173 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         }
     }
 
+    /// Connects TCP and performs the length-prefixed JSON HS256 JWT authentication handshake
+    /// matching `cmd/mac-egress-relay` byte-for-byte. Fails closed and disconnects on any error.
+    @discardableResult
+    func connectAndAuthenticate(sessionToken: String, timeoutSeconds: Int = 5) throws -> EgressRelayAuthResult {
+        let trimmedToken = sessionToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            disconnect()
+            throw EgressRelayError.authenticationFailed("Session token must be non-empty")
+        }
+
+        let clampedTimeout = max(1, timeoutSeconds)
+        let deadline = ProcessInfo.processInfo.systemUptime + TimeInterval(clampedTimeout)
+
+        lock.lock()
+        storedSessionToken = trimmedToken
+        lock.unlock()
+
+        try connect(timeoutSeconds: clampedTimeout)
+
+        struct AuthRequest: Encodable {
+            let type: String
+            let sessionToken: String
+        }
+        struct AuthResponse: Decodable {
+            let type: String
+            let nodeId: String?
+            let expiresAt: Int64?
+            let egressIp: String?
+            let error: String?
+            let message: String?
+            let reason: String?
+        }
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        readLock.lock()
+        defer { readLock.unlock() }
+
+        let reqData: Data
+        do {
+            reqData = try JSONEncoder().encode(AuthRequest(type: "auth", sessionToken: trimmedToken))
+        } catch {
+            disconnect()
+            throw EgressRelayError.authenticationFailed("Failed to encode auth handshake payload")
+        }
+
+        do {
+            try sendFrameUnlocked(reqData)
+        } catch {
+            disconnect()
+            throw EgressRelayError.authenticationFailed("Failed to transmit auth handshake frame")
+        }
+
+        guard let responseData = receiveFrameStrictUnlocked(deadline: deadline) else {
+            disconnect()
+            throw EgressRelayError.authenticationFailed("Relay closed connection or timed out awaiting auth response")
+        }
+
+        let response: AuthResponse
+        do {
+            response = try JSONDecoder().decode(AuthResponse.self, from: responseData)
+        } catch {
+            disconnect()
+            throw EgressRelayError.authenticationFailed("Malformed JSON response from relay during auth handshake")
+        }
+
+        guard response.type == "auth_ok" else {
+            let detail = response.error ?? response.message ?? response.reason ?? "unexpected response type '\(response.type)'"
+            disconnect()
+            throw EgressRelayError.authenticationFailed(detail)
+        }
+
+        guard let nodeId = response.nodeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !nodeId.isEmpty,
+              let expiresAt = response.expiresAt else {
+            disconnect()
+            throw EgressRelayError.authenticationFailed("Relay auth_ok response missing required nodeId or expiresAt")
+        }
+
+        let result = EgressRelayAuthResult(
+            nodeId: nodeId,
+            expiresAt: expiresAt,
+            egressIp: response.egressIp
+        )
+
+        lock.lock()
+        authenticated = true
+        lastAuthResult = result
+        lock.unlock()
+
+        return result
+    }
+
+    /// Sends a length-prefixed JSON `{"type":"ping"}` frame over the authenticated relay socket
+    /// and decodes the `{"type":"pong",...}` response.
+    func ping(timeoutSeconds: Int = 5) throws -> EgressRelayPong {
+        struct PingRequest: Encodable {
+            let type: String
+        }
+        struct PongResponse: Decodable {
+            let type: String
+            let nodeId: String?
+            let forwardedFrames: UInt64?
+            let droppedFrames: UInt64?
+            let egressIp: String?
+            let error: String?
+            let message: String?
+        }
+
+        guard isConnected else {
+            throw EgressRelayError.relayDisconnected(endpoint)
+        }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + TimeInterval(max(1, timeoutSeconds))
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        readLock.lock()
+        defer { readLock.unlock() }
+
+        let reqData = try JSONEncoder().encode(PingRequest(type: "ping"))
+        try sendFrameUnlocked(reqData)
+
+        guard let responseData = receiveFrameStrictUnlocked(deadline: deadline) else {
+            disconnect()
+            throw EgressRelayError.relayDisconnected(endpoint)
+        }
+
+        let response: PongResponse
+        do {
+            response = try JSONDecoder().decode(PongResponse.self, from: responseData)
+        } catch {
+            disconnect()
+            throw EgressRelayError.protocolError("Malformed JSON response to ping")
+        }
+
+        guard response.type == "pong" else {
+            let detail = response.error ?? response.message ?? "unexpected response type '\(response.type)'"
+            disconnect()
+            throw EgressRelayError.protocolError("Expected pong response from relay: \(detail)")
+        }
+
+        let fallbackNodeID: String
+        lock.lock()
+        fallbackNodeID = lastAuthResult?.nodeId ?? ""
+        lock.unlock()
+
+        return EgressRelayPong(
+            nodeId: response.nodeId ?? fallbackNodeID,
+            forwardedFrames: response.forwardedFrames ?? 0,
+            droppedFrames: response.droppedFrames ?? 0,
+            egressIp: response.egressIp
+        )
+    }
+
     func sendFrame(_ frame: Data) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
+        try sendFrameUnlocked(frame)
+    }
+
+    private func sendFrameUnlocked(_ frame: Data) throws {
+        guard frame.count >= 1, frame.count <= Self.maxFrameLength else {
+            throw EgressRelayError.protocolError(
+                "Frame length \(frame.count) out of bounds (1...\(Self.maxFrameLength))"
+            )
+        }
 
         lock.lock()
         let current = connection
@@ -831,7 +1090,7 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         }
         defer { current.releaseFD() }
 
-        // 4-byte big-endian frame length prefix + raw Ethernet frame
+        // 4-byte big-endian frame length prefix + payload bytes
         var header = UInt32(frame.count).bigEndian
         var payload = Data(bytes: &header, count: 4)
         payload.append(frame)
@@ -889,7 +1148,7 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         }
 
         let frameLen = (Int(lenBuf[0]) << 24) | (Int(lenBuf[1]) << 16) | (Int(lenBuf[2]) << 8) | Int(lenBuf[3])
-        guard frameLen > 0, frameLen <= 65_536 else {
+        guard frameLen >= 1, frameLen <= Self.maxFrameLength else {
             disconnect(ifMatching: current)
             return nil
         }
@@ -910,6 +1169,38 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         }
     }
 
+    /// Reads one complete length-prefixed frame before `deadline`, failing closed on timeout,
+    /// EOF, or invalid length. Requires `readLock` to be held by caller.
+    private func receiveFrameStrictUnlocked(deadline: TimeInterval) -> Data? {
+        lock.lock()
+        let current = connection
+        lock.unlock()
+
+        guard let current, let activeFD = current.acquireFD() else {
+            return nil
+        }
+        defer { current.releaseFD() }
+
+        var lenBuf = [UInt8](repeating: 0, count: 4)
+        guard readExactUntilDeadline(fd: activeFD, into: &lenBuf, count: 4, deadline: deadline) else {
+            disconnect(ifMatching: current)
+            return nil
+        }
+
+        let frameLen = (Int(lenBuf[0]) << 24) | (Int(lenBuf[1]) << 16) | (Int(lenBuf[2]) << 8) | Int(lenBuf[3])
+        guard frameLen >= 1, frameLen <= Self.maxFrameLength else {
+            disconnect(ifMatching: current)
+            return nil
+        }
+
+        var frameBuf = [UInt8](repeating: 0, count: frameLen)
+        guard readExactUntilDeadline(fd: activeFD, into: &frameBuf, count: frameLen, deadline: deadline) else {
+            disconnect(ifMatching: current)
+            return nil
+        }
+        return Data(frameBuf)
+    }
+
     func disconnect() {
         disconnect(ifMatching: nil)
     }
@@ -922,12 +1213,59 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         }
         let old = connection
         connection = nil
+        authenticated = false
+        lastAuthResult = nil
         lock.unlock()
         old?.close()
     }
 
     deinit {
         disconnect()
+    }
+
+    private func readExactUntilDeadline(
+        fd: Int32,
+        into buffer: inout [UInt8],
+        count: Int,
+        deadline: TimeInterval
+    ) -> Bool {
+        var total = 0
+        return buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            while total < count {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    return false
+                }
+                let waitMs = max(1, Int32(min(remaining * 1000.0, Double(Int32.max))))
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, waitMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if ready == 0 {
+                    return false
+                }
+                if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                    return false
+                }
+
+                let n = Darwin.read(fd, base.advanced(by: total), count - total)
+                if n < 0 {
+                    let err = errno
+                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
+                        continue
+                    }
+                    return false
+                }
+                if n == 0 {
+                    return false
+                }
+                total += n
+            }
+            return true
+        }
     }
 
     private func readExact(
@@ -1120,6 +1458,18 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return relay?.isConnected == true
+    }
+
+    /// Atomically attaches or swaps the active `EgressRelayTransport` (e.g. during
+    /// short-lived HS256 egress session renewal), disconnecting the previous relay if replaced.
+    func attachRelay(_ newRelay: (any EgressRelayTransport)?) {
+        lock.lock()
+        let previous = relay
+        relay = newRelay
+        lock.unlock()
+        if let previous, (previous as AnyObject) !== (newRelay as AnyObject?) {
+            previous.disconnect()
+        }
     }
 
     var stats: UserspaceBridgeStats {
