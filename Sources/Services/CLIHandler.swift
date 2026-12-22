@@ -1954,14 +1954,38 @@ enum CLIHandler {
         _ = posix_spawnattr_setsigdefault(&attr, &defaultSigSet)
         _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
 
+        func duplicateCStrings(_ strings: [String], scrubOnFree: Bool) throws -> [UnsafeMutablePointer<CChar>?] {
+            var pointers: [UnsafeMutablePointer<CChar>?] = []
+            pointers.reserveCapacity(strings.count + 1)
+            for str in strings {
+                guard let dup = strdup(str) else {
+                    for ptr in pointers {
+                        if let ptr {
+                            if scrubOnFree {
+                                let len = strlen(ptr)
+                                _ = memset_s(ptr, len, 0, len)
+                            }
+                            free(ptr)
+                        }
+                    }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
+                }
+                pointers.append(dup)
+            }
+            pointers.append(nil)
+            return pointers
+        }
+
         let argvStrings = [executablePath] + arguments
         let envStrings = environment.map { "\($0.key)=\($0.value)" }
-        let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
-        let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        let cArgv = try duplicateCStrings(argvStrings, scrubOnFree: false)
         defer {
             for ptr in cArgv {
                 free(ptr)
             }
+        }
+        let cEnvp = try duplicateCStrings(envStrings, scrubOnFree: true)
+        defer {
             for ptr in cEnvp {
                 if let ptr {
                     let len = strlen(ptr)
