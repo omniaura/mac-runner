@@ -437,9 +437,17 @@ actor InMemoryVMDriver: MacOSVMDriver {
     private(set) var stopHistory: [(id: UUID, force: Bool)] = []
     var failStartWith: MacOSVMError?
     var hostSupported: Bool
+    let hostPhysicalCPUs: Int
+    let hostMemoryBytes: UInt64
 
-    init(hostSupported: Bool = true) {
+    init(
+        hostSupported: Bool = true,
+        hostPhysicalCPUs: Int = ProcessInfo.processInfo.processorCount,
+        hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) {
         self.hostSupported = hostSupported
+        self.hostPhysicalCPUs = hostPhysicalCPUs
+        self.hostMemoryBytes = hostMemoryBytes
     }
 
     nonisolated func checkHostSupport() throws {
@@ -457,7 +465,10 @@ actor InMemoryVMDriver: MacOSVMDriver {
         if let error = failStartWith {
             throw error
         }
-        try instance.profile.validate()
+        try instance.profile.validate(
+            hostPhysicalCPUs: hostPhysicalCPUs,
+            hostMemoryBytes: hostMemoryBytes
+        )
         runningVMs[instance.id] = (instance, Date())
         startHistory.append(instance.id)
     }

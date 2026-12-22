@@ -477,34 +477,47 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         XCTAssertTrue(profile.contains("(deny file-write* (subpath \"/Applications\"))"))
         XCTAssertTrue(profile.contains("(deny file-write* (subpath \"/Library/LaunchDaemons\"))"))
 
-        // 1. Reading /Users (and ~/.aws, ~/.ssh) MUST fail with EPERM / Operation not permitted
+        // 1. Reading /Users, $HOME, and ~/.aws / ~/.ssh MUST fail inside Seatbelt
         //    (Note: probes directory listing only — NEVER reads or logs any secret file contents!)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let probeUsers = try WorkerSandbox.runSandboxed(
-            profileContent: profile,
-            executablePath: "/bin/ls",
-            arguments: ["/Users"]
-        )
-        XCTAssertNotEqual(probeUsers.exitCode, 0, "Listing /Users must fail inside Seatbelt sandbox")
-        XCTAssertTrue(
-            probeUsers.output.localizedCaseInsensitiveContains("Operation not permitted") ||
-                probeUsers.output.localizedCaseInsensitiveContains("Permission denied"),
-            "Expected EPERM on /Users, got: \(probeUsers.output)"
-        )
+        for alwaysExistingProtectedDir in ["/Users", home] {
+            let probe = try WorkerSandbox.runSandboxed(
+                profileContent: profile,
+                executablePath: "/bin/ls",
+                arguments: [alwaysExistingProtectedDir]
+            )
+            XCTAssertNotEqual(probe.exitCode, 0, "Listing \(alwaysExistingProtectedDir) must fail inside Seatbelt sandbox")
+            XCTAssertTrue(
+                probe.output.localizedCaseInsensitiveContains("Operation not permitted") ||
+                    probe.output.localizedCaseInsensitiveContains("Permission denied"),
+                "Expected EPERM on \(alwaysExistingProtectedDir), got: \(probe.output)"
+            )
+        }
 
         for sensitiveRel in [".aws", ".ssh"] {
             let probePath = "\(home)/\(sensitiveRel)"
+            let existsOnHost = FileManager.default.fileExists(atPath: probePath)
             let probeRes = try WorkerSandbox.runSandboxed(
                 profileContent: profile,
                 executablePath: "/bin/ls",
                 arguments: [probePath]
             )
             XCTAssertNotEqual(probeRes.exitCode, 0, "Accessing ~/\(sensitiveRel) must fail inside Seatbelt sandbox")
-            XCTAssertTrue(
-                probeRes.output.localizedCaseInsensitiveContains("Operation not permitted") ||
-                    probeRes.output.localizedCaseInsensitiveContains("Permission denied"),
-                "Expected EPERM on ~/\(sensitiveRel), got: \(probeRes.output)"
-            )
+            if existsOnHost {
+                XCTAssertTrue(
+                    probeRes.output.localizedCaseInsensitiveContains("Operation not permitted") ||
+                        probeRes.output.localizedCaseInsensitiveContains("Permission denied"),
+                    "Expected EPERM on existing ~/\(sensitiveRel), got: \(probeRes.output)"
+                )
+            } else {
+                // On clean CI runners where ~/.aws does not exist, XNU may return ENOENT or EPERM.
+                XCTAssertTrue(
+                    probeRes.output.localizedCaseInsensitiveContains("Operation not permitted") ||
+                        probeRes.output.localizedCaseInsensitiveContains("Permission denied") ||
+                        probeRes.output.localizedCaseInsensitiveContains("No such file or directory"),
+                    "Expected EPERM/ENOENT on absent ~/\(sensitiveRel), got: \(probeRes.output)"
+                )
+            }
         }
 
         // 2. Writing outside the scoped lease directory MUST fail with EPERM and never create the file
@@ -735,7 +748,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         // LeaseManager enforces owner headroom cumulatively across active leases
         let vmRoot = tempDir.appendingPathComponent("vms-headroom", isDirectory: true)
         let vmManager = MacOSVMManager(
-            driver: InMemoryVMDriver(),
+            driver: InMemoryVMDriver(hostPhysicalCPUs: 8, hostMemoryBytes: 16 * 1_073_741_824),
             cloneManager: APFSCloneManager(rootDirectory: vmRoot),
             applyNetworkRulesDryRun: true,
             hostPhysicalCPUs: 8,
