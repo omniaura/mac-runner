@@ -121,6 +121,7 @@ class RunnerManager: ObservableObject {
     private var logOnlyActiveJobs: [UUID: WorkflowJobSummary] = [:]
     private var nextLogOnlyJobID = -1
     private var jobLogScanTask: Task<Void, Never>?
+    private var runnerTemplateRefreshTask: Task<Void, Never>?
 
     /// Initialize the RunnerManager and restore runtime state.
     ///
@@ -224,6 +225,7 @@ class RunnerManager: ObservableObject {
     deinit {
         statusPollingTask?.cancel()
         jobLogScanTask?.cancel()
+        runnerTemplateRefreshTask?.cancel()
         for task in scheduledRestarts.values {
             task.cancel()
         }
@@ -759,7 +761,12 @@ class RunnerManager: ObservableObject {
                 // Create container configuration. `repositoryURL` is the value passed to
                 // `config.sh --url` inside the container, so it must point at the org or
                 // repo depending on the runner's scope.
-                let runnerVersion = await RunnerInstaller.shared.resolveRunnerVersion()
+                let runnerRelease = await RunnerInstaller.shared.resolveRunnerRelease(for: .linuxArm64)
+                guard let runnerDownloadSHA256 = runnerRelease.checksum(for: .linuxArm64) else {
+                    throw InstallerError.missingChecksum(
+                        asset: RunnerPlatform.linuxArm64.assetFilename(version: runnerRelease.version)
+                    )
+                }
                 let containerConfig = ContainerRunnerConfiguration(
                     containerImage: runner.containerImage,
                     cpuCount: 2,
@@ -776,7 +783,8 @@ class RunnerManager: ObservableObject {
                     labels: runner.labels,
                     tools: runner.containerTools ?? [],
                     enableGUI: runner.enableGUI,
-                    runnerDownloadURL: RunnerInstaller.linuxDownloadURL(version: runnerVersion),
+                    runnerDownloadURL: runnerRelease.downloadURL(for: .linuxArm64),
+                    runnerDownloadSHA256: runnerDownloadSHA256,
                     openFileLimit: runner.effectiveOpenFileLimit(global: currentSettings.openFileLimit),
                     logWriter: try {
                         RunnerLogs.rotateIfNeeded(logFile)
@@ -1012,6 +1020,14 @@ class RunnerManager: ObservableObject {
             while !Task.isCancelled {
                 await self?.scanJobLogs()
                 try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        // Periodically refresh the cached actions/runner tarball template without
+        // touching or downgrading persistent idle runners (which use GitHub's auto-update).
+        runnerTemplateRefreshTask = Task {
+            while !Task.isCancelled {
+                await RunnerInstaller.shared.refreshCachedTemplateIfDue()
+                try? await Task.sleep(for: .seconds(RunnerInstaller.templateRefreshInterval))
             }
         }
     }

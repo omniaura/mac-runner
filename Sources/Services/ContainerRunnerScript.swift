@@ -35,14 +35,46 @@ enum ContainerRunnerScript {
       if [ -x "$dir/run.sh" ]; then RUNNER_HOME="$dir"; break; fi
     done
     if [ -z "$RUNNER_HOME" ]; then
-      RUNNER_HOME=/runner
+      RUNNER_HOME="${MR_RUNNER_HOME:-/runner}"
+      if [ -z "${MR_RUNNER_SHA256:-}" ]; then
+        log "ERROR: missing expected SHA-256 checksum for Actions runner download; refusing to install."
+        exit 1
+      fi
+      case "$MR_RUNNER_SHA256" in
+        *[!0-9a-fA-F]*)
+          log "ERROR: invalid expected SHA-256 checksum for Actions runner download; refusing to install."
+          exit 1
+          ;;
+      esac
+      if [ "${#MR_RUNNER_SHA256}" -ne 64 ]; then
+        log "ERROR: invalid expected SHA-256 checksum length for Actions runner download; refusing to install."
+        exit 1
+      fi
       log "No Actions runner in this image; downloading $MR_RUNNER_URL"
       ensure_dir "$RUNNER_HOME"
       cd "$RUNNER_HOME"
+      rm -f runner.tar.gz
       curl -fsSL -o runner.tar.gz "$MR_RUNNER_URL"
+      expected_sha="$(printf '%s' "$MR_RUNNER_SHA256" | tr '[:upper:]' '[:lower:]')"
+      if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha="$(sha256sum runner.tar.gz | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+      elif command -v shasum >/dev/null 2>&1; then
+        actual_sha="$(shasum -a 256 runner.tar.gz | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+      else
+        rm -f runner.tar.gz
+        log "ERROR: neither sha256sum nor shasum is available to verify Actions runner download; refusing to install."
+        exit 1
+      fi
+      if [ "$actual_sha" != "$expected_sha" ]; then
+        rm -f runner.tar.gz
+        log "ERROR: Actions runner SHA-256 mismatch (expected $expected_sha, got $actual_sha); refusing to install."
+        exit 1
+      fi
       tar -xzf runner.tar.gz
-      rm runner.tar.gz
-      $SUDO ./bin/installdependencies.sh >/dev/null || log "installdependencies.sh failed; continuing"
+      rm -f runner.tar.gz
+      if [ -x ./bin/installdependencies.sh ]; then
+        $SUDO ./bin/installdependencies.sh >/dev/null || log "installdependencies.sh failed; continuing"
+      fi
     fi
 
     # Tools picked when the runner was created.
@@ -194,6 +226,7 @@ enum ContainerRunnerScript {
             "MR_NAME=\(config.runnerName)",
             "MR_LABELS=\(config.labels.joined(separator: ","))",
             "MR_RUNNER_URL=\(config.runnerDownloadURL)",
+            "MR_RUNNER_SHA256=\(config.runnerDownloadSHA256)",
             "MR_OPEN_FILES=\(config.openFileLimit)",
             "MR_WORK_DIR=\(workMount)",
             "MR_DIAG_DIR=\(diagnosticsMount)",

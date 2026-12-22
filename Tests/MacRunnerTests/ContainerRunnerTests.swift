@@ -2,7 +2,12 @@ import XCTest
 @testable import MacRunner
 
 final class ContainerRunnerTests: XCTestCase {
-    private func config(tools: [String] = [], labels: [String] = ["linux", "mac-runner"]) -> ContainerRunnerConfiguration {
+    private func config(
+        tools: [String] = [],
+        labels: [String] = ["linux", "mac-runner"],
+        runnerDownloadURL: String = RunnerInstaller.linuxDownloadURL(version: "2.337.0"),
+        runnerDownloadSHA256: String = RunnerInstaller.fallbackChecksums[.linuxArm64]!
+    ) -> ContainerRunnerConfiguration {
         ContainerRunnerConfiguration(
             containerImage: nil,
             workspaceURL: URL(fileURLWithPath: "/tmp/w"),
@@ -11,7 +16,8 @@ final class ContainerRunnerTests: XCTestCase {
             runnerName: "ctr 1",
             labels: labels,
             tools: tools,
-            runnerDownloadURL: RunnerInstaller.linuxDownloadURL(version: "2.337.0")
+            runnerDownloadURL: runnerDownloadURL,
+            runnerDownloadSHA256: runnerDownloadSHA256
         )
     }
 
@@ -38,6 +44,7 @@ final class ContainerRunnerTests: XCTestCase {
         XCTAssertTrue(environment.contains("MR_APT_PACKAGES=golang-go"))
         XCTAssertTrue(environment.contains("MR_INSTALL_GH=1"))
         XCTAssertTrue(environment.contains("MR_TOKEN=TOKEN with spaces'\""))
+        XCTAssertTrue(environment.contains("MR_RUNNER_SHA256=\(RunnerInstaller.fallbackChecksums[.linuxArm64]!)"))
     }
 
     func testScriptRegistersWithNameLabelsAndHostWorkDirectories() throws {
@@ -306,5 +313,62 @@ final class ContainerRunnerTests: XCTestCase {
         XCTAssertNotEqual(result.status, 0, result.output)
         XCTAssertFalse(result.registered)
         XCTAssertLessThan(Date().timeIntervalSince(start), 20, "readiness gives up after its deadline")
+    }
+
+    func testContainerRunnerDownloadVerifiesSHA256AndFailsClosedOnTampering() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctr-sha-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registered = root.appendingPathComponent("registered").path
+        try "#!/bin/bash\ntouch '\(registered)'\n".write(to: source.appendingPathComponent("config.sh"), atomically: true, encoding: .utf8)
+        try "#!/bin/bash\necho \"verified-run\"\n".write(to: source.appendingPathComponent("run.sh"), atomically: true, encoding: .utf8)
+        for file in ["config.sh", "run.sh"] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source.appendingPathComponent(file).path)
+        }
+        let archive = root.appendingPathComponent("runner.tar.gz")
+        let tar = try ProcessExecutor.run("/usr/bin/tar", arguments: ["-czf", archive.path, "-C", source.path, "."])
+        XCTAssertTrue(tar.succeeded, tar.output)
+        let goodSHA = try RunnerInstaller.sha256OfFile(atPath: archive.path)
+
+        func runDownloadTest(sha256: String, runnerHomeName: String) throws -> (status: Int32, output: String, runnerHome: URL) {
+            let runnerHome = root.appendingPathComponent(runnerHomeName, isDirectory: true)
+            let cfg = config(runnerDownloadURL: archive.absoluteString, runnerDownloadSHA256: sha256)
+            var env = ContainerRunnerScript.environment(for: cfg).reduce(into: [String: String]()) { result, pair in
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                result[String(parts[0])] = parts.count > 1 ? String(parts[1]) : ""
+            }
+            env["MR_RUNNER_CANDIDATES"] = root.appendingPathComponent("none").path
+            env["MR_RUNNER_HOME"] = runnerHome.path
+            env["MR_WORK_DIR"] = root.appendingPathComponent("work-\(runnerHomeName)").path
+            env["MR_DIAG_DIR"] = root.appendingPathComponent("diag-\(runnerHomeName)").path
+            env["MR_SUDO"] = ""
+            env["PATH"] = "/usr/bin:/bin"
+            let result = try runScript(environment: env)
+            return (result.status, result.output, runnerHome)
+        }
+
+        // 1. Missing SHA-256 fails closed before downloading.
+        let missing = try runDownloadTest(sha256: "", runnerHomeName: "home-missing")
+        XCTAssertNotEqual(missing.status, 0, missing.output)
+        XCTAssertTrue(missing.output.contains("missing expected SHA-256 checksum"), missing.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: registered))
+
+        // 2. Wrong SHA-256 fails closed without extracting or registering.
+        let wrongSHA = String(repeating: "0", count: 64)
+        XCTAssertNotEqual(wrongSHA, goodSHA)
+        let tampered = try runDownloadTest(sha256: wrongSHA, runnerHomeName: "home-tampered")
+        XCTAssertNotEqual(tampered.status, 0, tampered.output)
+        XCTAssertTrue(tampered.output.contains("SHA-256 mismatch"), tampered.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tampered.runnerHome.appendingPathComponent("run.sh").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tampered.runnerHome.appendingPathComponent("runner.tar.gz").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: registered))
+
+        // 3. Matching SHA-256 extracts and starts runner.
+        let verified = try runDownloadTest(sha256: goodSHA, runnerHomeName: "home-verified")
+        XCTAssertEqual(verified.status, 0, verified.output)
+        XCTAssertTrue(verified.output.contains("verified-run"), verified.output)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: registered))
     }
 }

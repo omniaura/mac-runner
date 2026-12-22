@@ -430,6 +430,10 @@ struct ContainerRunnerConfiguration {
     /// Linux runner tarball, used only when the image doesn't include the runner.
     var runnerDownloadURL: String
 
+    /// Expected SHA-256 digest (64 hex chars) for `runnerDownloadURL`; container startup
+    /// fails closed if the downloaded archive does not match.
+    var runnerDownloadSHA256: String = ""
+
     /// Maximum open file limit to set before starting the runner.
     var openFileLimit: Int = ResourceLimits.defaultOpenFileLimit
 

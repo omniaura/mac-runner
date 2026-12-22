@@ -43,3 +43,16 @@ jobs:
         run: |
           ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
           swift test --disable-sandbox
+
+  check-fallback-runner-version:
+    name: Check Fallback Runner Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify fallbackRunnerVersion freshness and pinned SHA-256 checksums
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/check-fallback-runner-version.sh
