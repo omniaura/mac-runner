@@ -128,6 +128,8 @@ enum CLIHandler {
             await handleProbe(args: Array(args.dropFirst()))
         case "sidecar":
             await handleSidecar(args: Array(args.dropFirst()))
+        case "worker":
+            await handleWorker(args: Array(args.dropFirst()))
         default:
             print("Unknown command: \(command)")
             printUsage()
@@ -168,6 +170,7 @@ enum CLIHandler {
           install-daemon    Generate _dittocompute unprivileged LaunchDaemon plist, profile & setup script
           probe             Inspect Apple Silicon capabilities & run micro-benchmarks (--json)
           sidecar           Run loopback-only (127.0.0.1) authenticated JSON daemon for Ditto Desktop
+          worker            Run live Ditto Mac Compute polling daemon with authenticated egress relay
           uninstall         Remove all runners and every file Mac Runner created
           help              Show this help message
           version           Show version
@@ -1709,6 +1712,385 @@ enum CLIHandler {
             writeStderr("Error: \(error.localizedDescription)\n")
             exitCode = 1
         }
+    }
+
+    @MainActor
+    private static func handleWorker(args: [String]) async {
+        if args.contains("--help") || args.contains("-h") {
+            print(WorkerCommand.usage)
+            return
+        }
+
+        let command: WorkerCommand
+        switch WorkerCommand.parse(args) {
+        case .success(let parsed):
+            command = parsed
+        case .failure(let error):
+            writeStderr("Error: \(error.text)\n\(WorkerCommand.usage)\n")
+            exitCode = 1
+            return
+        }
+
+        // Always scrub DITTO_API_TOKEN before leaving handleWorker (including sandbox setup errors).
+        // The sandbox branch also scrubs immediately after process.run() so the child inherits it
+        // while minimizing the launcher's exposure window.
+        defer { _ = unsetenv("DITTO_API_TOKEN") }
+
+        if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: command.leaseRoot,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                let profilePath: String
+                var tempProfileURL: URL?
+                if let explicitPath = command.sandboxProfilePath {
+                    guard command.accessPolicy != .publicPool else {
+                        writeStderr("Error: --sandbox-profile is not supported with --access-policy public_pool\n")
+                        exitCode = 1
+                        return
+                    }
+                    profilePath = explicitPath
+                } else {
+                    let config = command.makeSandboxConfig(workerBinaryPath: CommandLine.arguments.first)
+                    var profile = try WorkerSandbox.generateSeatbeltProfile(config: config)
+                    if let readyPath = command.readyFilePath {
+                        try WorkerSandbox.validateSandboxPath(readyPath, label: "readyFilePath", forbidUserHomes: true)
+                        let canonReady = WorkerSandbox.canonicalPath(readyPath)
+                        let canonReadyDir = (canonReady as NSString).deletingLastPathComponent
+                        profile += "\n;; Explicit --ready-file output target\n"
+                        profile += "(allow file-read* file-write* (literal \"\(canonReady)\") (subpath \"\(canonReadyDir)\"))\n"
+                    }
+                    if let caCertPath = command.relayTLSCACertPath {
+                        try WorkerSandbox.validateSandboxPath(caCertPath, label: "relayTLSCACertPath", forbidUserHomes: true)
+                        let canonCA = WorkerSandbox.canonicalPath(caCertPath)
+                        profile += "\n;; Explicit --relay-ca-cert trust anchor (read-only)\n"
+                        profile += "(allow file-read* (literal \"\(canonCA)\"))\n"
+                    }
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("mac-runner-worker-\(UUID().uuidString).sb")
+                    try profile.write(to: tmp, atomically: true, encoding: .utf8)
+                    _ = Darwin.chmod(tmp.path, 0o600)
+                    tempProfileURL = tmp
+                    profilePath = tmp.path
+                }
+                defer {
+                    if let tempProfileURL {
+                        try? FileManager.default.removeItem(at: tempProfileURL)
+                    }
+                }
+                guard let executablePath = CommandLine.arguments.first else {
+                    writeStderr("Error: could not resolve mac-runner executable path for --sandbox launch\n")
+                    exitCode = 1
+                    return
+                }
+
+                // Filter out --sandbox / --sandbox-profile before re-executing inside Seatbelt
+                // while preserving DITTO_API_TOKEN strictly in the child environment.
+                var childArgs = ["-f", profilePath, executablePath, "worker"]
+                var idx = 0
+                while idx < args.count {
+                    if args[idx] == "--sandbox" {
+                        idx += 1
+                    } else if args[idx] == "--sandbox-profile" {
+                        idx += 2
+                    } else {
+                        childArgs.append(args[idx])
+                        idx += 1
+                    }
+                }
+
+                // Install SIGINT/SIGTERM forwarding BEFORE spawning the child so a signal arriving
+                // during launch cannot kill the launcher and orphan the sandboxed worker.
+                // Installed via a nonisolated helper so Swift 6 @MainActor isolation checks
+                // never trap (SIGTRAP) when the DispatchSource fires on a background queue.
+                // We spawn via posix_spawn and wait with WNOWAIT so the child PID stays reserved
+                // until signalForwarder is detached and cancelled before waitpid() reaps it.
+                let signalForwarder = ChildSignalForwarder()
+                let childSignalSources = Self.installChildForwardingSignalSources(forwarder: signalForwarder)
+                var signalSourcesCancelled = false
+                let cleanupSignals: () -> [Int32] = {
+                    let buffered = signalForwarder.detachChild()
+                    if !signalSourcesCancelled {
+                        signalSourcesCancelled = true
+                        Self.cancelSignalSources(childSignalSources)
+                    }
+                    return buffered
+                }
+                defer {
+                    _ = cleanupSignals()
+                }
+
+                let childPID: pid_t
+                do {
+                    childPID = try Self.spawnSandboxedChild(
+                        executablePath: WorkerSandbox.sandboxExecPath,
+                        arguments: childArgs,
+                        environment: ProcessInfo.processInfo.environment
+                    )
+                } catch {
+                    let bufferedSignals = cleanupSignals()
+                    if let interruptedSig = bufferedSignals.first {
+                        exitCode = Self.handleLaunchFailureWithBufferedSignal(interruptedSig)
+                        return
+                    }
+                    throw error
+                }
+                // Scrub DITTO_API_TOKEN from the long-lived launcher immediately after the
+                // child inherits it so parent process inspection/core dumps cannot expose it.
+                _ = unsetenv("DITTO_API_TOKEN")
+                signalForwarder.attachChild(pid: childPID)
+
+                exitCode = Self.waitAndReapChild(pid: childPID) {
+                    _ = cleanupSignals()
+                }
+                return
+            } catch {
+                writeStderr("Error launching sandboxed worker: \(error.localizedDescription)\n")
+                exitCode = 1
+                return
+            }
+        }
+
+        // Scrub DITTO_API_TOKEN from process environment immediately after parsing
+        // so spawned child job processes can NEVER inherit the bearer secret.
+        _ = unsetenv("DITTO_API_TOKEN")
+
+        do {
+            let daemon = try WorkerDaemon(config: command.toDaemonConfig())
+
+            // Installed via a nonisolated helper so Swift 6 @MainActor isolation checks
+            // never trap (SIGTRAP) when SIGINT/SIGTERM arrives on a background queue.
+            let daemonSignalSources = Self.installWorkerStopSignalSources(daemon: daemon)
+            defer {
+                Self.cancelSignalSources(daemonSignalSources)
+            }
+
+            let ready = try await daemon.run()
+            if command.selfTestRelay {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(ready)
+                print(String(decoding: data, as: UTF8.self))
+                fflush(stdout)
+            }
+        } catch {
+            writeStderr("Error: \(error.localizedDescription)\n")
+            exitCode = 1
+        }
+    }
+
+    /// Synchronized signal forwarder that buffers SIGINT/SIGTERM arriving while a sandboxed
+    /// child process is spawning, delivers them only while the child is attached and alive,
+    /// and returns any undelivered buffered signals on detach (e.g. if launch fails).
+    final class ChildSignalForwarder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var childPID: pid_t?
+        private var isDetached = false
+        private var pendingSignals: [Int32] = []
+        private let deliverSignal: @Sendable (pid_t, Int32) -> Void
+
+        init(deliverSignal: @escaping @Sendable (pid_t, Int32) -> Void = { pid, sig in
+            _ = Darwin.kill(pid, sig)
+        }) {
+            self.deliverSignal = deliverSignal
+        }
+
+        func handleSignal(_ sig: Int32) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !isDetached else { return }
+            if let pid = childPID {
+                deliverSignal(pid, sig)
+            } else if !pendingSignals.contains(sig) {
+                pendingSignals.append(sig)
+            }
+        }
+
+        func attachChild(pid: pid_t) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !isDetached else { return }
+            childPID = pid
+            let buffered = pendingSignals
+            pendingSignals.removeAll()
+            for sig in buffered {
+                deliverSignal(pid, sig)
+            }
+        }
+
+        /// Stops signal forwarding to prevent signaling a reaped or reused PID, and returns
+        /// any buffered signals that arrived before a child PID was attached.
+        @discardableResult
+        func detachChild() -> [Int32] {
+            lock.lock()
+            defer { lock.unlock() }
+            isDetached = true
+            childPID = nil
+            let buffered = pendingSignals
+            pendingSignals.removeAll()
+            return buffered
+        }
+    }
+
+    /// Spawns a sandboxed child process via `posix_spawn`, resetting `SIGINT`/`SIGTERM`
+    /// to `SIG_DFL` in the child and scrubbing temporary environment buffers before returning.
+    nonisolated static func spawnSandboxedChild(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]
+    ) throws -> pid_t {
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
+        }
+        defer { _ = posix_spawnattr_destroy(&attr) }
+
+        var defaultSigSet = sigset_t()
+        sigemptyset(&defaultSigSet)
+        sigaddset(&defaultSigSet, SIGINT)
+        sigaddset(&defaultSigSet, SIGTERM)
+        _ = posix_spawnattr_setsigdefault(&attr, &defaultSigSet)
+        _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+
+        func duplicateCStrings(_ strings: [String], scrubOnFree: Bool) throws -> [UnsafeMutablePointer<CChar>?] {
+            var pointers: [UnsafeMutablePointer<CChar>?] = []
+            pointers.reserveCapacity(strings.count + 1)
+            for str in strings {
+                guard let dup = strdup(str) else {
+                    for ptr in pointers {
+                        if let ptr {
+                            if scrubOnFree {
+                                let len = strlen(ptr)
+                                _ = memset_s(ptr, len, 0, len)
+                            }
+                            free(ptr)
+                        }
+                    }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
+                }
+                pointers.append(dup)
+            }
+            pointers.append(nil)
+            return pointers
+        }
+
+        let argvStrings = [executablePath] + arguments
+        let envStrings = environment.map { "\($0.key)=\($0.value)" }
+        let cArgv = try duplicateCStrings(argvStrings, scrubOnFree: false)
+        defer {
+            for ptr in cArgv {
+                free(ptr)
+            }
+        }
+        let cEnvp = try duplicateCStrings(envStrings, scrubOnFree: true)
+        defer {
+            for ptr in cEnvp {
+                if let ptr {
+                    let len = strlen(ptr)
+                    _ = memset_s(ptr, len, 0, len)
+                    free(ptr)
+                }
+            }
+        }
+
+        var childPID: pid_t = 0
+        let spawnErr = posix_spawn(&childPID, executablePath, nil, &attr, cArgv, cEnvp)
+        guard spawnErr == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: spawnErr) ?? .EIO)
+        }
+        return childPID
+    }
+
+    /// Waits for `pid` to exit WITHOUT reaping it (`WNOWAIT`) so the OS cannot reuse `pid`
+    /// while signal forwarding is active, invokes `beforeReap()` to detach signal forwarding
+    /// under lock and cancel signal sources, and only then calls `waitpid()` to reap the child.
+    nonisolated static func waitAndReapChild(
+        pid: pid_t,
+        beforeReap: () -> Void
+    ) -> Int32 {
+        var info = siginfo_t()
+        while true {
+            let res = Darwin.waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT)
+            if res == 0 { break }
+            if errno == EINTR { continue }
+            break
+        }
+
+        beforeReap()
+
+        var status: Int32 = 0
+        while Darwin.waitpid(pid, &status, 0) < 0 {
+            if errno == EINTR { continue }
+            return 1
+        }
+        let signalBits = status & 0x7F
+        if signalBits == 0 {
+            return (status >> 8) & 0xFF
+        }
+        return 128 + signalBits
+    }
+
+    /// Replays a buffered SIGINT/SIGTERM after default signal dispositions have been restored
+    /// when sandboxed child launch fails, returning the conventional `128 + sig` exit code if
+    /// signal delivery returns (e.g. under a custom test hook).
+    nonisolated static func handleLaunchFailureWithBufferedSignal(
+        _ sig: Int32,
+        replaySignal: (Int32) -> Void = { _ = Darwin.raise($0) }
+    ) -> Int32 {
+        replaySignal(sig)
+        return 128 + sig
+    }
+
+    /// Installs `SIGINT` and `SIGTERM` handlers outside `@MainActor` isolation before child spawn.
+    /// Uses a no-op `sigaction` with `SA_RESTART` rather than `SIG_IGN` so `execve` resets the
+    /// child's signal disposition to `SIG_DFL` (ensuring early forwarded signals are not ignored).
+    nonisolated static func installChildForwardingSignalSources(
+        forwarder: ChildSignalForwarder
+    ) -> [DispatchSourceSignal] {
+        let signals: [Int32] = [SIGINT, SIGTERM]
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        return signals.map { sig in
+            var sa = sigaction()
+            sa.__sigaction_u.__sa_handler = { _ in }
+            sigemptyset(&sa.sa_mask)
+            sa.sa_flags = SA_RESTART
+            _ = sigaction(sig, &sa, nil)
+
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            source.setEventHandler {
+                forwarder.handleSignal(sig)
+            }
+            source.resume()
+            return source
+        }
+    }
+
+    /// Installs `SIGINT` and `SIGTERM` handlers outside `@MainActor` isolation so requesting
+    /// graceful `WorkerDaemon` drain never triggers Swift 6 `@MainActor` `SIGTRAP` aborts.
+    nonisolated static func installWorkerStopSignalSources(daemon: WorkerDaemon) -> [DispatchSourceSignal] {
+        let signals: [Int32] = [SIGINT, SIGTERM]
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        return signals.map { sig in
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            source.setEventHandler {
+                Task {
+                    await daemon.requestStop()
+                }
+            }
+            source.resume()
+            return source
+        }
+    }
+
+    nonisolated static func cancelSignalSources(_ sources: [DispatchSourceSignal]) {
+        for source in sources {
+            source.cancel()
+        }
+        signal(SIGINT, SIG_DFL)
+        signal(SIGTERM, SIG_DFL)
     }
 
     private static func writeStderr(_ message: String) {

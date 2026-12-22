@@ -652,3 +652,277 @@ struct SidecarCommand: Equatable {
         return .success(cmd)
     }
 }
+
+/// Parsed `mac-runner worker` arguments + environment configuration.
+struct WorkerCommand: Equatable {
+    var backendURL: URL
+    var apiToken: String
+    var accessPolicy: WorkerAccessPolicy = .ownerOnly
+    var egressPolicy: EgressPolicy = .dittoRelay
+    var driver: WorkerDriverMode = .virtualization
+    var sandbox: Bool = false
+    var sandboxProfilePath: String?
+    var leaseRoot: String = WorkerSandboxConfig.defaultLeaseDataRoot
+    var egressRelayHint: String = WorkerSandboxConfig.defaultEgressRelayEndpoint
+    var pollIntervalMs: Int = 500
+    var heartbeatIntervalSec: Int = 30
+    var maxSlots: Int = 2
+    var acceptComputeRisks: Bool = false
+    var allowDevAttestation: Bool = false
+    var selfTestRelay: Bool = false
+    var readyFilePath: String?
+    var relayTLSCACertPath: String?
+
+    static let usage = """
+    Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
+                                                      --accept-compute-risks
+                                                      [--access-policy owner_only|public_pool]
+                                                      [--egress-policy ditto_relay]
+                                                      [--driver virtualization|sandboxed-workspace]
+                                                      [--sandbox] [--sandbox-profile <path>]
+                                                      [--lease-root <path>] [--egress-relay <host:port>]
+                                                      [--relay-ca-cert <path>]
+                                                      [--poll-interval-ms <N>] [--heartbeat-interval-sec <N>]
+                                                      [--max-slots <1|2>] [--ready-file <path>]
+                                                      [--self-test-relay] [--allow-dev-attestation]
+
+    Environment:
+      DITTO_API_TOKEN  (required) Bearer token for /api/v5/mac-compute/* — env var ONLY, never CLI flags
+    """
+
+    static func parse(
+        _ args: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Result<WorkerCommand, CLIParseError> {
+        var rawBackendURL: String?
+        var accessPolicy: WorkerAccessPolicy = .ownerOnly
+        var egressPolicy: EgressPolicy = .dittoRelay
+        var driver: WorkerDriverMode = .virtualization
+        var sandbox = false
+        var sandboxProfilePath: String?
+        var leaseRoot = WorkerSandboxConfig.defaultLeaseDataRoot
+        var egressRelayHint = WorkerSandboxConfig.defaultEgressRelayEndpoint
+        var pollIntervalMs = 500
+        var heartbeatIntervalSec = 30
+        var maxSlots = 2
+        var acceptComputeRisks = false
+        var allowDevAttestation = false
+        var selfTestRelay = false
+        var readyFilePath: String?
+        var relayTLSCACertPath: String?
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--token", "--bearer-token", "--api-token", "--auth-token", "--secret":
+                return .failure(.message("DITTO_API_TOKEN must be passed via environment variable only, never as a CLI flag"))
+            case "--backend-url":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--backend-url requires a URL"))
+                }
+                rawBackendURL = args[i + 1]
+                i += 2
+            case "--access-policy":
+                guard i + 1 < args.count, let parsed = WorkerAccessPolicy(cliValue: args[i + 1]) else {
+                    return .failure(.message("--access-policy must be 'owner_only' or 'public_pool'"))
+                }
+                accessPolicy = parsed
+                i += 2
+            case "--egress-policy":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--egress-policy requires a value (ditto_relay)"))
+                }
+                let rawPolicy = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard let parsed = EgressPolicy(rawValue: rawPolicy) else {
+                    return .failure(.message("--egress-policy must be 'ditto_relay' (invalid value '\(args[i + 1])')"))
+                }
+                do {
+                    try parsed.validateForCurrentRuntime()
+                } catch {
+                    return .failure(.message(error.localizedDescription))
+                }
+                egressPolicy = parsed
+                i += 2
+            case "--driver":
+                guard i + 1 < args.count, let parsed = WorkerDriverMode(cliValue: args[i + 1]) else {
+                    return .failure(.message("--driver must be 'virtualization' or 'sandboxed-workspace'"))
+                }
+                driver = parsed
+                i += 2
+            case "--sandbox":
+                sandbox = true
+                i += 1
+            case "--sandbox-profile":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--sandbox-profile requires a file path"))
+                }
+                sandbox = true
+                sandboxProfilePath = args[i + 1]
+                i += 2
+            case "--lease-root":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--lease-root requires a directory path"))
+                }
+                leaseRoot = args[i + 1]
+                i += 2
+            case "--egress-relay":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--egress-relay requires host:port"))
+                }
+                egressRelayHint = args[i + 1]
+                i += 2
+            case "--poll-interval-ms":
+                guard i + 1 < args.count, let parsed = Int(args[i + 1]), parsed > 0 else {
+                    return .failure(.message("--poll-interval-ms requires a positive integer"))
+                }
+                pollIntervalMs = parsed
+                i += 2
+            case "--heartbeat-interval-sec":
+                guard i + 1 < args.count, let parsed = Int(args[i + 1]), parsed > 0 else {
+                    return .failure(.message("--heartbeat-interval-sec requires a positive integer"))
+                }
+                heartbeatIntervalSec = parsed
+                i += 2
+            case "--max-slots":
+                let maxAllowed = MacOSVMConstants.maxConcurrentMacOSVMs
+                guard i + 1 < args.count, let parsed = Int(args[i + 1]), (1...maxAllowed).contains(parsed) else {
+                    return .failure(.message("--max-slots must be an integer between 1 and \(maxAllowed)"))
+                }
+                maxSlots = parsed
+                i += 2
+            case "--accept-compute-risks":
+                acceptComputeRisks = true
+                i += 1
+            case "--allow-dev-attestation":
+                allowDevAttestation = true
+                i += 1
+            case "--self-test-relay":
+                selfTestRelay = true
+                i += 1
+            case "--ready-file":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--ready-file requires a file path"))
+                }
+                readyFilePath = args[i + 1]
+                i += 2
+            case "--relay-ca-cert":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--relay-ca-cert requires a PEM/DER certificate file path"))
+                }
+                relayTLSCACertPath = args[i + 1]
+                i += 2
+            default:
+                return .failure(.message("Unknown option '\(arg)'"))
+            }
+        }
+
+        // Fail-closed validation of egress policy even when using default.
+        do {
+            try egressPolicy.validateForCurrentRuntime()
+        } catch {
+            return .failure(.message(error.localizedDescription))
+        }
+
+        guard let rawBackendURL = rawBackendURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawBackendURL.isEmpty,
+              let parsedURL = URL(string: rawBackendURL),
+              let scheme = parsedURL.scheme?.lowercased(),
+              let host = parsedURL.host?.lowercased(),
+              !host.isEmpty else {
+            return .failure(.message("--backend-url is required and must be a valid https:// (or loopback http://127.0.0.1:...) URL"))
+        }
+
+        let isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        guard scheme == "https" || (scheme == "http" && isLoopback) else {
+            return .failure(.message("--backend-url must use https:// for non-loopback hosts (plain http:// is allowed only for 127.0.0.1 / localhost / ::1)"))
+        }
+
+        guard let rawToken = environment["DITTO_API_TOKEN"],
+              !rawToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(.message("DITTO_API_TOKEN environment variable is required and must be non-empty"))
+        }
+        let tokenBytes = Array(rawToken.utf8)
+        for byte in tokenBytes {
+            if byte == 0x00 || byte == 0x0A || byte == 0x0D {
+                return .failure(.message("DITTO_API_TOKEN must not contain NUL or newline characters"))
+            }
+        }
+
+        if accessPolicy == .publicPool, sandboxProfilePath != nil {
+            return .failure(.message("--sandbox-profile is not supported with --access-policy public_pool"))
+        }
+        if accessPolicy == .publicPool, relayTLSCACertPath != nil {
+            return .failure(.message("--relay-ca-cert is not supported with --access-policy public_pool"))
+        }
+
+        return .success(WorkerCommand(
+            backendURL: parsedURL,
+            apiToken: rawToken,
+            accessPolicy: accessPolicy,
+            egressPolicy: egressPolicy,
+            driver: driver,
+            sandbox: sandbox,
+            sandboxProfilePath: sandboxProfilePath,
+            leaseRoot: leaseRoot,
+            egressRelayHint: egressRelayHint,
+            pollIntervalMs: pollIntervalMs,
+            heartbeatIntervalSec: heartbeatIntervalSec,
+            maxSlots: maxSlots,
+            acceptComputeRisks: acceptComputeRisks,
+            allowDevAttestation: allowDevAttestation,
+            selfTestRelay: selfTestRelay,
+            readyFilePath: readyFilePath,
+            relayTLSCACertPath: relayTLSCACertPath
+        ))
+    }
+
+    func toDaemonConfig() -> WorkerDaemonConfig {
+        WorkerDaemonConfig(
+            backendURL: backendURL,
+            apiToken: apiToken,
+            accessPolicy: accessPolicy,
+            egressPolicy: egressPolicy,
+            driver: driver,
+            sandbox: sandbox,
+            sandboxProfilePath: sandboxProfilePath,
+            leaseRoot: leaseRoot,
+            pollIntervalMs: pollIntervalMs,
+            heartbeatIntervalSec: heartbeatIntervalSec,
+            maxSlots: maxSlots,
+            operatorConsent: acceptComputeRisks ? MacComputeConsentInput.standard() : nil,
+            allowDevAttestation: allowDevAttestation,
+            selfTestRelay: selfTestRelay,
+            readyFilePath: readyFilePath,
+            relayTLSCACertPath: relayTLSCACertPath
+        )
+    }
+
+    /// Extracts `host:port` for the Seatbelt control-plane socket rule from `backendURL`.
+    func controlPlaneEndpoint() -> String {
+        let host = backendURL.host ?? "api.ditto.network"
+        let defaultPort = backendURL.scheme?.lowercased() == "http" ? 80 : 443
+        let port = backendURL.port ?? defaultPort
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(formattedHost):\(port)"
+    }
+
+    /// Builds the Seatbelt sandbox configuration for `mac-runner worker --sandbox`.
+    /// Never sets `allowLoopbackIPC: true`: even for loopback backends, `controlPlaneEndpoint()`
+    /// emits a strictly port-scoped `(remote tcp "localhost:<port>")` rule so arbitrary host
+    /// loopback services (Postgres, Redis, SSH, local admin APIs) remain denied fail-closed.
+    func makeSandboxConfig(workerBinaryPath: String?) -> WorkerSandboxConfig {
+        WorkerSandboxConfig(
+            leaseDataRoot: leaseRoot,
+            egressRelayEndpoint: egressRelayHint,
+            controlPlaneEndpoint: controlPlaneEndpoint(),
+            workerBinaryPath: workerBinaryPath,
+            allowLoopbackIPC: false
+        )
+    }
+
+    var isLoopbackBackend: Bool {
+        guard let host = backendURL.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+}
