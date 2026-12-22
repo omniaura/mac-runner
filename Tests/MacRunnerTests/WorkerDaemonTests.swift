@@ -1344,6 +1344,425 @@ final class WorkerDaemonTests: XCTestCase {
         )
     }
 
+    func testPinnedLeaseFileOpenBlocksParentSymlinkRaceOnWriteAndRead() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("pinned-leases", isDirectory: true)
+        let outsideDir = tempDir.appendingPathComponent("outside-secret-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let outsideSecret = outsideDir.appendingPathComponent("secret.txt")
+        let sentinel = "OUTSIDE_SECRET_DO_NOT_TOUCH"
+        try sentinel.write(to: outsideSecret, atomically: true, encoding: .utf8)
+
+        let executor = try SandboxedWorkspaceExecutor(
+            leaseRoot: leaseRoot.path,
+            maxSlots: 2,
+            enforceSeatbeltOnExec: false
+        )
+        let leaseId = "lease-pinned-1"
+        _ = await executor.execute(job: makeJob(
+            id: "s1",
+            leaseId: leaseId,
+            kind: "start_vm",
+            payload: .object(["leaseId": .string(leaseId)])
+        ))
+
+        let workDir = try await executor.leaseWorkDirectory(for: leaseId)
+        let subPath = (workDir as NSString).appendingPathComponent("sub")
+
+        // 1. Static intermediate parent symlink must be rejected for both write_file and read_file.
+        try FileManager.default.createSymbolicLink(atPath: subPath, withDestinationPath: outsideDir.path)
+
+        let staticWrite = await executor.execute(job: makeJob(
+            id: "w-static",
+            leaseId: leaseId,
+            kind: "write_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/sub/secret.txt"),
+                "dataBase64": .string(Data("pwned".utf8).base64EncodedString())
+            ])
+        ))
+        XCTAssertEqual(staticWrite.status, "failed", "write_file through parent symlink must fail")
+
+        let staticRead = await executor.execute(job: makeJob(
+            id: "r-static",
+            leaseId: leaseId,
+            kind: "read_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/sub/secret.txt")
+            ])
+        ))
+        XCTAssertEqual(staticRead.status, "failed", "read_file through parent symlink must fail")
+        XCTAssertEqual(try String(contentsOf: outsideSecret, encoding: .utf8), sentinel)
+
+        // 2. Concurrent race: aggressively toggle `sub` between a real directory and a symlink
+        // to `outsideDir` while issuing repeated write_file and read_file calls.
+        try FileManager.default.removeItem(atPath: subPath)
+        final class RaceStopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stopped = false
+            var isStopped: Bool { lock.withLock { stopped } }
+            func stop() { lock.withLock { stopped = true } }
+        }
+        let stopFlag = RaceStopFlag()
+        let outsidePath = outsideDir.path
+        let raceTask = Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var toggle = false
+            while !stopFlag.isStopped {
+                let altPath = subPath + ".alt"
+                try? fm.removeItem(atPath: altPath)
+                if toggle {
+                    try? fm.createSymbolicLink(atPath: altPath, withDestinationPath: outsidePath)
+                } else {
+                    try? fm.createDirectory(atPath: altPath, withIntermediateDirectories: true)
+                }
+                _ = Darwin.unlink(subPath)
+                _ = Darwin.rmdir(subPath)
+                _ = Darwin.rename(altPath, subPath)
+                toggle.toggle()
+            }
+        }
+
+        let benignPayload = Data("inside-only".utf8).base64EncodedString()
+        for i in 0..<40 {
+            _ = await executor.execute(job: makeJob(
+                id: "w-race-\(i)",
+                leaseId: leaseId,
+                kind: "write_file",
+                payload: .object([
+                    "leaseId": .string(leaseId),
+                    "path": .string("/work/sub/secret.txt"),
+                    "dataBase64": .string(benignPayload)
+                ])
+            ))
+            let readOutcome = await executor.execute(job: makeJob(
+                id: "r-race-\(i)",
+                leaseId: leaseId,
+                kind: "read_file",
+                payload: .object([
+                    "leaseId": .string(leaseId),
+                    "path": .string("/work/sub/secret.txt")
+                ])
+            ))
+            if case .object(let obj) = readOutcome.result,
+               case .string(let b64) = obj["dataBase64"],
+               let decoded = Data(base64Encoded: b64) {
+                XCTAssertNotEqual(
+                    String(decoding: decoded, as: UTF8.self),
+                    sentinel,
+                    "read_file must NEVER leak out-of-jail file contents during parent symlink race"
+                )
+            }
+        }
+
+        stopFlag.stop()
+        await raceTask.value
+
+        XCTAssertEqual(
+            try String(contentsOf: outsideSecret, encoding: .utf8),
+            sentinel,
+            "write_file must NEVER overwrite out-of-jail file during parent symlink race"
+        )
+    }
+
+    func testReadFileForUnseenLeaseIsTrackedAndRemovedByCleanup() async throws {
+        let leaseRoot = tempDir.appendingPathComponent("read-cleanup-leases", isDirectory: true)
+        let executor = try SandboxedWorkspaceExecutor(
+            leaseRoot: leaseRoot.path,
+            maxSlots: 2,
+            enforceSeatbeltOnExec: false
+        )
+        let leaseId = "lease-read-unseen-1"
+        let baseDir = try await executor.leaseBaseDirectory(for: leaseId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: baseDir))
+
+        let outcome = await executor.execute(job: makeJob(
+            id: "r-unseen",
+            leaseId: leaseId,
+            kind: "read_file",
+            payload: .object([
+                "leaseId": .string(leaseId),
+                "path": .string("/work/missing.txt")
+            ])
+        ))
+        XCTAssertEqual(outcome.status, "completed")
+        if case .object(let obj) = outcome.result {
+            XCTAssertEqual(obj["notFound"], .bool(true))
+        } else {
+            XCTFail("Expected notFound response")
+        }
+
+        let activeCountBefore = await executor.activeLeaseCount
+        XCTAssertEqual(activeCountBefore, 1, "Read-touched unseen lease must be tracked in activeLeases")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: baseDir))
+
+        await executor.cleanupAllLeases()
+        let activeCountAfter = await executor.activeLeaseCount
+        XCTAssertEqual(activeCountAfter, 0)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: baseDir),
+            "cleanupAllLeases must remove directories created by read_file for unseen leases"
+        )
+    }
+
+    func testHeartbeatFailuresBackOffAcrossCompletedJobs() async throws {
+        let apiToken = "ditto_hb_backoff_token"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.hb.sig"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-hb-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.6.7.8",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let jobs: [MacComputeJobView] = (1...5).map { idx in
+            makeJob(
+                id: "hb-job-\(idx)",
+                leaseId: "lease-hb-1",
+                nodeId: "node-hb-1",
+                kind: "write_file",
+                payload: .object([
+                    "leaseId": .string("lease-hb-1"),
+                    "path": .string("/work/file-\(idx).txt"),
+                    "dataBase64": .string(Data("ok-\(idx)".utf8).base64EncodedString())
+                ])
+            )
+        }
+
+        // First heartbeat (activation after enroll) succeeds; all subsequent heartbeats return 503.
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-hb-1",
+            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relaySessionToken: relayJWT,
+            queuedJobs: jobs,
+            heartbeatScriptedStatuses: [200, 503, 503, 503, 503, 503, 503, 503, 503]
+        )
+        defer { backendServer.stop() }
+
+        let leaseRoot = tempDir.appendingPathComponent("hb-backoff-leases", isDirectory: true)
+        let config = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            pollIntervalMs: 30,
+            heartbeatIntervalSec: 1,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true
+        )
+
+        let daemon = try WorkerDaemon(config: config, logger: { _ in })
+        let runTask = Task { try await daemon.run() }
+
+        let deadline = Date().addingTimeInterval(5)
+        while backendServer.completedJobs.count < 5 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        await daemon.requestStop()
+        _ = try await runTask.value
+
+        XCTAssertEqual(backendServer.completedJobs.count, 5, "All 5 jobs should still complete while heartbeats fail")
+        // Expected heartbeat attempts: 1 activation + 1 initial post-relay failure (enters 1s backoff).
+        // Must NOT fire an additional heartbeat per completed job (which would be >= 6).
+        XCTAssertLessThanOrEqual(
+            backendServer.heartbeatAttempts,
+            3,
+            "Failed heartbeats must back off instead of retrying on every completed job (got \(backendServer.heartbeatAttempts))"
+        )
+    }
+
+    func testLongRunningJobDoesNotBlockHeartbeatsOrRelayRenewal() async throws {
+        actor BlockingExecutor: WorkerJobExecuting {
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var hasStarted = false
+            private var hasReleased = false
+            private var executedCount = 0
+
+            var activeLeaseCount: Int { hasStarted && !hasReleased ? 1 : 0 }
+            var totalExecuted: Int { executedCount }
+
+            func waitUntilJobStarted() async {
+                if hasStarted { return }
+                await withCheckedContinuation { cont in
+                    startedContinuation = cont
+                }
+            }
+
+            func releaseJob() {
+                hasReleased = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+
+            func execute(job: MacComputeJobView) async -> WorkerJobOutcome {
+                executedCount += 1
+                hasStarted = true
+                startedContinuation?.resume()
+                startedContinuation = nil
+                if !hasReleased {
+                    await withCheckedContinuation { cont in
+                        releaseContinuation = cont
+                    }
+                }
+                return .completed(.object(["ok": .bool(true)]))
+            }
+
+            func cleanupAllLeases() async {}
+        }
+
+        let apiToken = "ditto_longjob_token"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.longjob.sig"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-longjob-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.7.8.9",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let blockingJob = makeJob(
+            id: "long-job-1",
+            leaseId: "lease-long-1",
+            nodeId: "node-longjob-1",
+            kind: "exec",
+            payload: .object(["leaseId": .string("lease-long-1"), "argv": .array([.string("/bin/sleep"), .string("10")])])
+        )
+
+        // Short 2s relay session TTL -> renewAt = now + 1s, and heartbeatIntervalSec = 1s.
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-longjob-1",
+            relayEndpoint: "tcp://127.0.0.1:\(relayServer.port)",
+            relaySessionToken: relayJWT,
+            queuedJobs: [blockingJob],
+            egressSessionTTLSeconds: 2
+        )
+        defer { backendServer.stop() }
+
+        let blockingExecutor = BlockingExecutor()
+        let leaseRoot = tempDir.appendingPathComponent("longjob-leases", isDirectory: true)
+        let config = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            pollIntervalMs: 50,
+            heartbeatIntervalSec: 1,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true
+        )
+
+        let daemon = try WorkerDaemon(config: config, executor: blockingExecutor, logger: { _ in })
+        let runTask = Task { try await daemon.run() }
+
+        await blockingExecutor.waitUntilJobStarted()
+        let heartbeatsAtStart = backendServer.heartbeatRequests.count
+        let renewalsAtStart = backendServer.egressSessionRequests
+
+        // Keep the job blocked until BOTH a heartbeat and a relay renewal occur mid-execution.
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            if backendServer.heartbeatRequests.count > heartbeatsAtStart &&
+                backendServer.egressSessionRequests > renewalsAtStart {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let heartbeatsDuringJob = backendServer.heartbeatRequests.count
+        let renewalsDuringJob = backendServer.egressSessionRequests
+        XCTAssertGreaterThan(
+            heartbeatsDuringJob,
+            heartbeatsAtStart,
+            "Periodic heartbeat must fire while a long-running job is still executing"
+        )
+        XCTAssertGreaterThan(
+            renewalsDuringJob,
+            renewalsAtStart,
+            "Expiring egress relay session must renew while a long-running job is still executing"
+        )
+        XCTAssertEqual(backendServer.completedJobs.count, 0, "Job must still be blocked during assertions")
+
+        await blockingExecutor.releaseJob()
+        let completeDeadline = Date().addingTimeInterval(3.0)
+        while backendServer.completedJobs.count < 1 && Date() < completeDeadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        await daemon.requestStop()
+        _ = try await runTask.value
+
+        XCTAssertEqual(backendServer.completedJobs.count, 1, "Long-running job must be reported complete exactly once")
+        let executedCount = await blockingExecutor.totalExecuted
+        XCTAssertEqual(executedCount, 1)
+    }
+
+    func testChildSignalForwarderBuffersPreSpawnSignalsAndFlushesOnAttach() {
+        final class RecordedSignals: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(pid_t, Int32)] = []
+            func append(_ pid: pid_t, _ sig: Int32) { lock.withLock { items.append((pid, sig)) } }
+            var all: [(pid_t, Int32)] { lock.withLock { items } }
+        }
+
+        let recorded = RecordedSignals()
+        let forwarder = CLIHandler.ChildSignalForwarder { pid, sig in
+            recorded.append(pid, sig)
+        }
+
+        // Signal arrives before child PID is known -> must be buffered, not dropped.
+        forwarder.handleSignal(SIGTERM)
+        forwarder.handleSignal(SIGTERM) // duplicate pending signal coalesced
+        XCTAssertTrue(recorded.all.isEmpty, "Signal must not be delivered before child PID is attached")
+
+        // Attaching child PID immediately flushes the buffered signal.
+        forwarder.attachChild(pid: 4242)
+        XCTAssertEqual(recorded.all.count, 1)
+        XCTAssertEqual(recorded.all[0].0, 4242)
+        XCTAssertEqual(recorded.all[0].1, SIGTERM)
+
+        // Subsequent signals forward immediately.
+        forwarder.handleSignal(SIGINT)
+        XCTAssertEqual(recorded.all.count, 2)
+        XCTAssertEqual(recorded.all[1].0, 4242)
+        XCTAssertEqual(recorded.all[1].1, SIGINT)
+    }
+
+    @MainActor
+    func testHandleWorkerScrubsAPITokenWhenSandboxSetupFails() async {
+        let leaseRoot = tempDir.appendingPathComponent("scrub-fail-leases", isDirectory: true)
+        setenv("DITTO_API_TOKEN", "ditto_must_be_scrubbed_on_sandbox_error", 1)
+        defer { _ = unsetenv("DITTO_API_TOKEN") }
+
+        CLIHandler.exitCode = 0
+        let handled = await CLIHandler.handle(arguments: [
+            "mac-runner",
+            "worker",
+            "--backend-url", "http://127.0.0.1:50071",
+            "--lease-root", leaseRoot.path,
+            "--sandbox",
+            "--ready-file", "/Users/forbidden-home/ready.json",
+            "--accept-compute-risks"
+        ])
+
+        XCTAssertTrue(handled)
+        XCTAssertEqual(CLIHandler.exitCode, 1, "Invalid --ready-file under /Users must fail sandbox setup")
+        XCTAssertNil(
+            getenv("DITTO_API_TOKEN"),
+            "DITTO_API_TOKEN must be scrubbed from environment even when sandbox setup fails before process.run()"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeJob(
@@ -1606,8 +2025,11 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
     private var _pollScriptedStatuses: [Int]
     private var _completeScriptedStatuses: [Int]
     private var _egressSessionScriptedStatuses: [Int]
+    private var _heartbeatScriptedStatuses: [Int]
+    private let egressSessionTTLSeconds: Int
     private var _challengeRequests = 0
     private var _enrollRequests: [MacComputeEnrollRequest] = []
+    private var _heartbeatAttempts = 0
     private var _heartbeatRequests: [MacComputeHeartbeatRequest] = []
     private var _egressSessionRequests = 0
     private var _pollRequests = 0
@@ -1619,6 +2041,7 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
 
     var challengeRequests: Int { lock.withLock { _challengeRequests } }
     var enrollRequests: [MacComputeEnrollRequest] { lock.withLock { _enrollRequests } }
+    var heartbeatAttempts: Int { lock.withLock { _heartbeatAttempts } }
     var heartbeatRequests: [MacComputeHeartbeatRequest] { lock.withLock { _heartbeatRequests } }
     var egressSessionRequests: Int { lock.withLock { _egressSessionRequests } }
     var pollRequests: Int { lock.withLock { _pollRequests } }
@@ -1636,7 +2059,9 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         queuedJobs: [MacComputeJobView],
         pollScriptedStatuses: [Int] = [],
         completeScriptedStatuses: [Int] = [],
-        egressSessionScriptedStatuses: [Int] = []
+        egressSessionScriptedStatuses: [Int] = [],
+        heartbeatScriptedStatuses: [Int] = [],
+        egressSessionTTLSeconds: Int = 900
     ) throws {
         self.expectedToken = expectedToken
         self.assignedNodeId = assignedNodeId
@@ -1646,6 +2071,8 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         self._pollScriptedStatuses = pollScriptedStatuses
         self._completeScriptedStatuses = completeScriptedStatuses
         self._egressSessionScriptedStatuses = egressSessionScriptedStatuses
+        self._heartbeatScriptedStatuses = heartbeatScriptedStatuses
+        self.egressSessionTTLSeconds = egressSessionTTLSeconds
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
@@ -1762,6 +2189,18 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
             writeHTTPResponse(fd, status: 400, json: #"{"error":"bad enroll payload"}"#)
 
         case "/api/v5/mac-compute/heartbeat":
+            let scriptedError: Int? = lock.withLock {
+                _heartbeatAttempts += 1
+                if !_heartbeatScriptedStatuses.isEmpty {
+                    let status = _heartbeatScriptedStatuses.removeFirst()
+                    if status != 200 { return status }
+                }
+                return nil
+            }
+            if let errorStatus = scriptedError {
+                writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"heartbeat unavailable"}"#)
+                return
+            }
             if let hb = try? decoder.decode(MacComputeHeartbeatRequest.self, from: req.body) {
                 lock.withLock { _heartbeatRequests.append(hb) }
                 writeHTTPResponse(fd, status: 200, json: #"{"ok":true}"#)
@@ -1782,13 +2221,13 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
                 writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"relay session unavailable"}"#)
                 return
             }
-            let exp = ISO8601DateFormatter().string(from: Date().addingTimeInterval(900))
+            let exp = ISO8601DateFormatter().string(from: Date().addingTimeInterval(TimeInterval(egressSessionTTLSeconds)))
             let resp = MacComputeEgressSessionResponse(
                 nodeId: assignedNodeId,
                 relayEndpoint: relayEndpoint,
                 sessionToken: relaySessionToken,
                 expiresAt: exp,
-                ttlSeconds: 900,
+                ttlSeconds: egressSessionTTLSeconds,
                 blockedCidrs: ["10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16"],
                 blockedPorts: [25, 465, 587, 5353]
             )

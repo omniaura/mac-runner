@@ -692,7 +692,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             case "start_vm":
                 return try handleStartVM(job)
             case "exec":
-                return try handleExec(job)
+                return try await handleExec(job)
             case "write_file":
                 return try handleWriteFile(job)
             case "read_file":
@@ -792,9 +792,9 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         return standardized
     }
 
-    /// Resolves a tenant-supplied file or working-directory path strictly inside `<leaseRoot>/<leaseId>/work`.
-    /// Rejects `..` traversals, out-of-jail absolute paths (`/etc/passwd`, `/Users/...`), and symlink escapes.
-    func resolveJailedPath(leaseId: String, rawPath: String) throws -> String {
+    /// Parses and validates a tenant-supplied path into clean relative components strictly inside
+    /// `<leaseRoot>/<leaseId>/work`, rejecting NUL bytes, `..` traversals, and out-of-jail absolute paths.
+    private func resolveJailedComponents(leaseId: String, rawPath: String) throws -> (canonicalWorkDir: String, components: [String]) {
         let workDir = try leaseWorkDirectory(for: leaseId)
         let canonicalWorkDir = Self.posixCanonicalPath(workDir)
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -836,6 +836,14 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             cleanComponents.append(s)
         }
 
+        return (canonicalWorkDir, cleanComponents)
+    }
+
+    /// Resolves a tenant-supplied file or working-directory path strictly inside `<leaseRoot>/<leaseId>/work`.
+    /// Rejects `..` traversals, out-of-jail absolute paths (`/etc/passwd`, `/Users/...`), and symlink escapes.
+    func resolveJailedPath(leaseId: String, rawPath: String) throws -> String {
+        let (canonicalWorkDir, cleanComponents) = try resolveJailedComponents(leaseId: leaseId, rawPath: rawPath)
+
         let standardizedPath: String = cleanComponents.reduce(canonicalWorkDir) { partial, comp in
             (partial as NSString).appendingPathComponent(comp)
         }
@@ -860,6 +868,153 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         }
 
         return standardizedPath
+    }
+
+    private enum PinnedLeaseOpenMode {
+        case read
+        case writeCreateParents
+    }
+
+    /// Pins `<leaseRoot>/<leaseId>/work` with a directory file descriptor and walks every parent
+    /// component with `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` before opening the leaf
+    /// relative to the pinned parent FD. Eliminates TOCTOU symlink-replacement races by concurrent
+    /// tenant `exec` processes for both reads and writes.
+    /// Returns `nil` when `mode == .read` and an intermediate directory or leaf does not exist (`ENOENT`).
+    private func openPinnedLeaseFile(
+        leaseId: String,
+        rawPath: String,
+        mode: PinnedLeaseOpenMode
+    ) throws -> Int32? {
+        let safeLeaseID = try Self.validateLeaseID(leaseId)
+        let (_, cleanComponents) = try resolveJailedComponents(leaseId: safeLeaseID, rawPath: rawPath)
+        guard let leaf = cleanComponents.last else {
+            throw WorkerDaemonError.workspaceJailViolation(
+                mode == .writeCreateParents
+                    ? "Cannot overwrite workspace root directory as a file"
+                    : "Target '\(rawPath)' is not a regular file"
+            )
+        }
+
+        // Pin from the worker-owned lease root down through `<leaseId>/work` using O_NOFOLLOW
+        // at every step so even a tenant replacing `<leaseId>/work` with a symlink cannot escape.
+        let rootFD = Darwin.open(canonicalLeaseRootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            throw WorkerDaemonError.driverError("Failed to open lease root directory (errno \(errno))")
+        }
+        var currentFD = rootFD
+        defer {
+            if currentFD >= 0 {
+                Darwin.close(currentFD)
+            }
+        }
+
+        for fixedComponent in [safeLeaseID, "work"] {
+            let nextFD = Darwin.openat(currentFD, fixedComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard nextFD >= 0 else {
+                let err = errno
+                if err == ELOOP || err == ENOTDIR {
+                    throw WorkerDaemonError.workspaceJailViolation(
+                        "Lease workspace component '\(fixedComponent)' is not a real directory"
+                    )
+                }
+                throw WorkerDaemonError.driverError(
+                    "Failed to open lease workspace component '\(fixedComponent)' (errno \(err))"
+                )
+            }
+            Darwin.close(currentFD)
+            currentFD = nextFD
+        }
+
+        for component in cleanComponents.dropLast() {
+            var nextFD = Darwin.openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                let err = errno
+                if err == ELOOP || err == ENOTDIR {
+                    throw WorkerDaemonError.workspaceJailViolation(
+                        "Refusing to traverse symlink or non-directory component '\(component)' inside lease workspace"
+                    )
+                }
+                if err == ENOENT {
+                    switch mode {
+                    case .read:
+                        return nil
+                    case .writeCreateParents:
+                        if Darwin.mkdirat(currentFD, component, 0o700) != 0 && errno != EEXIST {
+                            let mkErr = errno
+                            throw WorkerDaemonError.driverError(
+                                "Failed to create directory '\(component)' in lease workspace (errno \(mkErr))"
+                            )
+                        }
+                        nextFD = Darwin.openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        if nextFD < 0 {
+                            let retryErr = errno
+                            if retryErr == ELOOP || retryErr == ENOTDIR {
+                                throw WorkerDaemonError.workspaceJailViolation(
+                                    "Refusing to traverse symlink or non-directory component '\(component)' inside lease workspace"
+                                )
+                            }
+                            throw WorkerDaemonError.driverError(
+                                "Failed to open directory '\(component)' in lease workspace (errno \(retryErr))"
+                            )
+                        }
+                    }
+                } else {
+                    throw WorkerDaemonError.driverError(
+                        "Failed to open directory '\(component)' in lease workspace (errno \(err))"
+                    )
+                }
+            }
+            Darwin.close(currentFD)
+            currentFD = nextFD
+        }
+
+        let fileFD: Int32
+        switch mode {
+        case .read:
+            fileFD = Darwin.openat(currentFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            if fileFD < 0 {
+                let err = errno
+                if err == ENOENT {
+                    return nil
+                }
+                if err == ELOOP {
+                    throw WorkerDaemonError.workspaceJailViolation("Refusing to follow symlink on read_file")
+                }
+                throw WorkerDaemonError.driverError("Failed to read '\(rawPath)' (errno \(err))")
+            }
+        case .writeCreateParents:
+            fileFD = Darwin.openat(
+                currentFD,
+                leaf,
+                O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+                0o600
+            )
+            if fileFD < 0 {
+                let err = errno
+                if err == ELOOP {
+                    throw WorkerDaemonError.workspaceJailViolation("Refusing to write through symlink inside lease workspace")
+                }
+                if err == EISDIR {
+                    throw WorkerDaemonError.workspaceJailViolation("Cannot overwrite directory as a file")
+                }
+                if err == ENXIO {
+                    throw WorkerDaemonError.workspaceJailViolation("Target '\(rawPath)' is not a regular file")
+                }
+                throw WorkerDaemonError.driverError("Failed to open '\(rawPath)' for write (errno \(err))")
+            }
+        }
+
+        var st = stat()
+        guard fstat(fileFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fileFD)
+            throw WorkerDaemonError.workspaceJailViolation("Target '\(rawPath)' is not a regular file")
+        }
+
+        let fdFlags = Darwin.fcntl(fileFD, F_GETFL, 0)
+        if fdFlags >= 0 && (fdFlags & O_NONBLOCK) != 0 {
+            _ = Darwin.fcntl(fileFD, F_SETFL, fdFlags & ~O_NONBLOCK)
+        }
+        return fileFD
     }
 
     private static func isPath(_ path: String, insideDirectory directory: String) -> Bool {
@@ -900,34 +1055,12 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             throw WorkerDaemonError.invalidJobPayload("write_file dataBase64 is not valid base64")
         }
 
-        let targetPath = try resolveJailedPath(leaseId: leaseId, rawPath: payload.path)
-        let workDir = try leaseWorkDirectory(for: leaseId)
-        let canonicalWorkDir = Self.posixCanonicalPath(workDir)
-        guard targetPath != canonicalWorkDir else {
-            throw WorkerDaemonError.workspaceJailViolation("Cannot overwrite workspace root directory as a file")
-        }
-
-        let parentPath = (targetPath as NSString).deletingLastPathComponent
-        try FileManager.default.createDirectory(
-            atPath: parentPath,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-
-        // Re-verify parent & leaf after directory creation to defeat symlink races.
-        let resolvedParent = Self.posixCanonicalPath(parentPath)
-        guard Self.isPath(resolvedParent, insideDirectory: canonicalWorkDir) else {
-            throw WorkerDaemonError.workspaceJailViolation("Parent directory escapes lease workspace jail")
-        }
-
-        var existingStat = stat()
-        if lstat(targetPath, &existingStat) == 0, (existingStat.st_mode & S_IFMT) == S_IFLNK {
-            throw WorkerDaemonError.workspaceJailViolation("Refusing to write through symlink inside lease workspace")
-        }
-
-        let fd = Darwin.open(targetPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw WorkerDaemonError.driverError("Failed to open '\(payload.path)' for write (errno \(errno))")
+        guard let fd = try openPinnedLeaseFile(
+            leaseId: leaseId,
+            rawPath: payload.path,
+            mode: .writeCreateParents
+        ) else {
+            throw WorkerDaemonError.driverError("Failed to open '\(payload.path)' for write")
         }
         defer { Darwin.close(fd) }
 
@@ -962,30 +1095,21 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         let payload = try rawPayload.decodePayload(ReadFileJobPayload.self)
         let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
         _ = try ensureLeaseDirectories(for: leaseId)
+        activeLeases.insert(leaseId)
 
-        let targetPath = try resolveJailedPath(leaseId: leaseId, rawPath: payload.path)
         let requestedMax = payload.maxBytes ?? Self.defaultMaxReadBytes
         let limit = max(1, min(requestedMax > 0 ? requestedMax : Self.defaultMaxReadBytes, Self.hardMaxReadBytes))
 
-        let fd = Darwin.open(targetPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0 {
-            let err = errno
-            if err == ENOENT {
-                return .completed(.object([
-                    "notFound": .bool(true)
-                ]))
-            }
-            if err == ELOOP {
-                throw WorkerDaemonError.workspaceJailViolation("Refusing to follow symlink on read_file")
-            }
-            throw WorkerDaemonError.driverError("Failed to read '\(payload.path)' (errno \(err))")
+        guard let fd = try openPinnedLeaseFile(
+            leaseId: leaseId,
+            rawPath: payload.path,
+            mode: .read
+        ) else {
+            return .completed(.object([
+                "notFound": .bool(true)
+            ]))
         }
         defer { Darwin.close(fd) }
-
-        var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            throw WorkerDaemonError.workspaceJailViolation("Target '\(payload.path)' is not a regular file")
-        }
 
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 16_384)
@@ -1019,7 +1143,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         ]))
     }
 
-    private func handleExec(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
+    private func handleExec(_ job: MacComputeJobView) async throws -> WorkerJobOutcome {
         guard let rawPayload = job.payload else {
             throw WorkerDaemonError.invalidJobPayload("exec requires payload")
         }
@@ -1111,14 +1235,21 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             try? stderrHandle.close()
         }
 
-        let drainResult = Self.drainProcessOutputWithPoll(
-            process: process,
-            finished: finished,
-            stdoutFD: stdoutHandle.fileDescriptor,
-            stderrFD: stderrHandle.fileDescriptor,
-            timeoutSeconds: timeoutSeconds,
-            maxOutputBytes: Self.maxExecOutputBytes
-        )
+        let stdoutFD = stdoutHandle.fileDescriptor
+        let stderrFD = stderrHandle.fileDescriptor
+        let drainResult = await withCheckedContinuation { (continuation: CheckedContinuation<ExecDrainResult, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Self.drainProcessOutputWithPoll(
+                    process: process,
+                    finished: finished,
+                    stdoutFD: stdoutFD,
+                    stderrFD: stderrFD,
+                    timeoutSeconds: timeoutSeconds,
+                    maxOutputBytes: Self.maxExecOutputBytes
+                )
+                continuation.resume(returning: result)
+            }
+        }
 
         let elapsed = startClock.duration(to: ContinuousClock.now)
         let durationMs = Int64(elapsed.components.seconds) * 1000
@@ -1137,7 +1268,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         ]))
     }
 
-    private struct ExecDrainResult {
+    private struct ExecDrainResult: Sendable {
         var stdout: Data
         var stderr: Data
         var stdoutTruncated: Bool
@@ -1564,6 +1695,10 @@ actor WorkerDaemon {
     private var relayEgressIp: String?
     private var lastRelayRTTMs: Int?
     private var lastHeartbeatAt: Date?
+    private var heartbeatRetryNotBefore: Date?
+    private var heartbeatFailureCount: Int = 0
+    private var isRenewingRelay = false
+    private var isSendingHeartbeat = false
     private var stopRequested = false
     private var drained = false
     private var readyStatus: WorkerReadyStatus?
@@ -1615,6 +1750,7 @@ actor WorkerDaemon {
     var currentNodeId: String? { nodeId }
     var currentReadyStatus: WorkerReadyStatus? { readyStatus }
     var isRelayConnected: Bool { bridge?.isRelayConfiguredAndConnected == true }
+    private var isStopRequested: Bool { stopRequested }
 
     func requestStop() {
         stopRequested = true
@@ -1707,7 +1843,11 @@ actor WorkerDaemon {
         }
 
         // Emit an initial active heartbeat carrying the live relay RTT.
-        try? await sendHeartbeat(nodeId: enrolledNodeId, posture: posture)
+        do {
+            try await sendHeartbeat(nodeId: enrolledNodeId, posture: posture)
+        } catch {
+            recordHeartbeatFailure(error)
+        }
 
         // Optional one-shot self-test mode: verify relay + write ready file + drain cleanly.
         if config.selfTestRelay {
@@ -1715,37 +1855,30 @@ actor WorkerDaemon {
             return ready
         }
 
-        // 5. Main poll + heartbeat + relay-renewal loop.
+        // 5. Run independent maintenance (heartbeats + egress relay renewal) concurrently
+        // so long-running jobs never starve heartbeats or let relay sessions expire.
+        let maintenanceSleepNs: UInt64 = min(
+            max(UInt64(config.pollIntervalMs) * 1_000_000, 50_000_000),
+            250_000_000
+        )
+        let maintenanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: maintenanceSleepNs)
+                if Task.isCancelled { break }
+                guard let self else { break }
+                if await self.isStopRequested { break }
+                await self.performMaintenanceTick(nodeId: enrolledNodeId)
+            }
+        }
+        defer {
+            maintenanceTask.cancel()
+        }
+
+        // Main job poll loop.
         let pollNs = UInt64(config.pollIntervalMs) * 1_000_000
         var pollRateLimitStreak = 0
         while !stopRequested && !Task.isCancelled {
-            // Auto-renew egress relay session before expiry (or reconnect if dropped),
-            // respecting bounded exponential retry backoff after transient failures.
-            if shouldRenewRelaySession() {
-                do {
-                    try await establishAuthenticatedRelaySession(nodeId: enrolledNodeId)
-                } catch {
-                    // Fail closed: drop active relay attachment so bridge drops guest frames until re-authed,
-                    // and back off exponentially instead of hammering /egress-session every poll interval.
-                    relayRenewalFailureCount = min(relayRenewalFailureCount + 1, 6)
-                    let backoffSeconds = min(pow(2.0, Double(relayRenewalFailureCount - 1)), 60.0)
-                    relayRetryNotBefore = Date().addingTimeInterval(backoffSeconds)
-                    logger("[mac-runner worker] egress relay renewal failed (fail-closed; retry in \(Int(backoffSeconds))s): \(error.localizedDescription)")
-                    bridge?.attachRelay(nil)
-                    relayClient?.disconnect()
-                    relayClient = nil
-                }
-            }
-
-            // Periodic heartbeat.
-            if shouldSendHeartbeat() {
-                let currentPosture = collectLivePosture()
-                do {
-                    try await sendHeartbeat(nodeId: enrolledNodeId, posture: currentPosture)
-                } catch {
-                    logger("[mac-runner worker] heartbeat warning: \(error.localizedDescription)")
-                }
-            }
+            await performMaintenanceTick(nodeId: enrolledNodeId)
 
             // Poll next queued job only while relay is connected (fail-closed).
             var nextSleepNs = pollNs
@@ -1789,6 +1922,10 @@ actor WorkerDaemon {
 
             await sleepInterruptible(nanoseconds: nextSleepNs)
         }
+
+        // Stop background maintenance before draining so no post-drain heartbeat or renewal races shutdown.
+        maintenanceTask.cancel()
+        _ = await maintenanceTask.value
 
         // 6. Graceful shutdown: drain node + disconnect bridge & relay cleanly.
         await shutdown(reason: "worker_shutdown")
@@ -1861,6 +1998,60 @@ actor WorkerDaemon {
         return (capabilities, posture, report)
     }
 
+    // MARK: - Background Maintenance (Relay Renewal + Heartbeat)
+
+    private func performMaintenanceTick(nodeId: String) async {
+        guard !stopRequested && !Task.isCancelled else { return }
+        await performRelayRenewalIfNeeded(nodeId: nodeId)
+        guard !stopRequested && !Task.isCancelled else { return }
+        await performHeartbeatIfNeeded(nodeId: nodeId)
+    }
+
+    private func performRelayRenewalIfNeeded(nodeId: String) async {
+        guard !isRenewingRelay, !stopRequested, !Task.isCancelled, shouldRenewRelaySession() else {
+            return
+        }
+        isRenewingRelay = true
+        defer { isRenewingRelay = false }
+
+        do {
+            try await establishAuthenticatedRelaySession(nodeId: nodeId)
+        } catch {
+            // Fail closed: detach bridge & drop client so guest frames drop until re-authenticated,
+            // and enforce bounded exponential backoff so degraded backends are not hammered every poll.
+            relayRenewalFailureCount = min(relayRenewalFailureCount + 1, 7)
+            let backoffSeconds = min(pow(2.0, Double(relayRenewalFailureCount - 1)), 60.0)
+            relayRetryNotBefore = Date().addingTimeInterval(backoffSeconds)
+            logger("[mac-runner worker] egress relay renewal failed (fail-closed; retry in \(Int(backoffSeconds))s): \(error.localizedDescription)")
+            bridge?.attachRelay(nil)
+            relayClient?.disconnect()
+            relayClient = nil
+        }
+    }
+
+    private func performHeartbeatIfNeeded(nodeId: String) async {
+        guard !isSendingHeartbeat, !stopRequested, !Task.isCancelled, shouldSendHeartbeat() else {
+            return
+        }
+        isSendingHeartbeat = true
+        defer { isSendingHeartbeat = false }
+
+        let currentPosture = collectLivePosture()
+        do {
+            try await sendHeartbeat(nodeId: nodeId, posture: currentPosture)
+        } catch {
+            recordHeartbeatFailure(error)
+        }
+    }
+
+    private func recordHeartbeatFailure(_ error: Error) {
+        heartbeatFailureCount = min(heartbeatFailureCount + 1, 7)
+        let maxBackoff = Double(max(config.heartbeatIntervalSec, 60))
+        let backoffSeconds = min(pow(2.0, Double(heartbeatFailureCount - 1)), maxBackoff)
+        heartbeatRetryNotBefore = Date().addingTimeInterval(backoffSeconds)
+        logger("[mac-runner worker] heartbeat warning (retry in \(Int(backoffSeconds))s): \(error.localizedDescription)")
+    }
+
     // MARK: - Egress Relay Session & Renewal
 
     private func shouldRenewRelaySession(now: Date = Date()) -> Bool {
@@ -1908,6 +2099,12 @@ actor WorkerDaemon {
             throw WorkerDaemonError.relayHandshakeFailed(error.localizedDescription)
         }
 
+        guard !stopRequested && !Task.isCancelled else {
+            client.disconnect()
+            return
+        }
+
+        let previousRelay = self.relayClient
         if let existingBridge = self.bridge {
             existingBridge.attachRelay(client)
         } else {
@@ -1920,6 +2117,9 @@ actor WorkerDaemon {
         }
 
         self.relayClient = client
+        if let previousRelay, previousRelay !== client {
+            previousRelay.disconnect()
+        }
         let now = Date()
         let sessionExpiry = session.parsedExpiryDate(now: now)
         let authExpiry = authResult.expiresAt > 0
@@ -1952,6 +2152,9 @@ actor WorkerDaemon {
     // MARK: - Heartbeat
 
     private func shouldSendHeartbeat(now: Date = Date()) -> Bool {
+        if let retryAt = heartbeatRetryNotBefore, now < retryAt {
+            return false
+        }
         guard let last = lastHeartbeatAt else { return true }
         return now.timeIntervalSince(last) >= TimeInterval(config.heartbeatIntervalSec)
     }
@@ -1987,6 +2190,8 @@ actor WorkerDaemon {
         )
         try await backend.heartbeat(req)
         lastHeartbeatAt = Date()
+        heartbeatFailureCount = 0
+        heartbeatRetryNotBefore = nil
     }
 
     // MARK: - Ready File

@@ -1606,6 +1606,11 @@ enum CLIHandler {
             exitCode = 1
             return
         }
+        // Always scrub DITTO_API_TOKEN before leaving handleWorker (including sandbox setup errors).
+        // The sandbox branch also scrubs immediately after process.run() so the child inherits it
+        // while minimizing the launcher's exposure window.
+        defer { _ = unsetenv("DITTO_API_TOKEN") }
+
         if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
             do {
                 let profilePath: String
@@ -1731,6 +1736,11 @@ enum CLIHandler {
             return
         }
 
+        // Always scrub DITTO_API_TOKEN before leaving handleWorker (including sandbox setup errors).
+        // The sandbox branch also scrubs immediately after process.run() so the child inherits it
+        // while minimizing the launcher's exposure window.
+        defer { _ = unsetenv("DITTO_API_TOKEN") }
+
         if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
             do {
                 try FileManager.default.createDirectory(
@@ -1788,18 +1798,21 @@ enum CLIHandler {
                 }
                 process.arguments = childArgs
 
-                // Forward SIGINT/SIGTERM to the sandboxed worker so it drains cleanly.
+                // Install SIGINT/SIGTERM forwarding BEFORE spawning the child so a signal arriving
+                // during launch cannot kill the launcher and orphan the sandboxed worker.
                 // Installed via a nonisolated helper so Swift 6 @MainActor isolation checks
                 // never trap (SIGTRAP) when the DispatchSource fires on a background queue.
+                let signalForwarder = ChildSignalForwarder()
+                let childSignalSources = Self.installChildForwardingSignalSources(forwarder: signalForwarder)
+                defer {
+                    Self.cancelSignalSources(childSignalSources)
+                }
+
                 try process.run()
                 // Scrub DITTO_API_TOKEN from the long-lived launcher immediately after the
                 // child inherits it so parent process inspection/core dumps cannot expose it.
                 _ = unsetenv("DITTO_API_TOKEN")
-                let childPID = process.processIdentifier
-                let childSignalSources = Self.installChildForwardingSignalSources(childPID: childPID)
-                defer {
-                    Self.cancelSignalSources(childSignalSources)
-                }
+                signalForwarder.attachChild(pid: process.processIdentifier)
 
                 process.waitUntilExit()
                 exitCode = process.terminationStatus
@@ -1839,16 +1852,70 @@ enum CLIHandler {
         }
     }
 
-    /// Installs `SIGINT` and `SIGTERM` handlers outside `@MainActor` isolation so forwarding
-    /// signals to a sandboxed child process never triggers Swift 6 actor-isolation traps.
-    nonisolated static func installChildForwardingSignalSources(childPID: pid_t) -> [DispatchSourceSignal] {
+    /// Synchronized signal forwarder that buffers SIGINT/SIGTERM arriving while a sandboxed
+    /// child process is spawning and delivers them immediately once the child PID is published.
+    final class ChildSignalForwarder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var childPID: pid_t?
+        private var pendingSignals: [Int32] = []
+        private let deliverSignal: @Sendable (pid_t, Int32) -> Void
+
+        init(deliverSignal: @escaping @Sendable (pid_t, Int32) -> Void = { pid, sig in
+            _ = Darwin.kill(pid, sig)
+        }) {
+            self.deliverSignal = deliverSignal
+        }
+
+        func handleSignal(_ sig: Int32) {
+            let targetPID: pid_t?
+            lock.lock()
+            if let pid = childPID {
+                targetPID = pid
+            } else {
+                if !pendingSignals.contains(sig) {
+                    pendingSignals.append(sig)
+                }
+                targetPID = nil
+            }
+            lock.unlock()
+
+            if let targetPID {
+                deliverSignal(targetPID, sig)
+            }
+        }
+
+        func attachChild(pid: pid_t) {
+            let buffered: [Int32]
+            lock.lock()
+            childPID = pid
+            buffered = pendingSignals
+            pendingSignals.removeAll()
+            lock.unlock()
+
+            for sig in buffered {
+                deliverSignal(pid, sig)
+            }
+        }
+    }
+
+    /// Installs `SIGINT` and `SIGTERM` handlers outside `@MainActor` isolation before child spawn.
+    /// Uses a no-op `sigaction` with `SA_RESTART` rather than `SIG_IGN` so `execve` resets the
+    /// child's signal disposition to `SIG_DFL` (ensuring early forwarded signals are not ignored).
+    nonisolated static func installChildForwardingSignalSources(
+        forwarder: ChildSignalForwarder
+    ) -> [DispatchSourceSignal] {
         let signals: [Int32] = [SIGINT, SIGTERM]
         let queue = DispatchQueue.global(qos: .userInitiated)
         return signals.map { sig in
-            signal(sig, SIG_IGN)
+            var sa = sigaction()
+            sa.__sigaction_u.__sa_handler = { _ in }
+            sigemptyset(&sa.sa_mask)
+            sa.sa_flags = SA_RESTART
+            _ = sigaction(sig, &sa, nil)
+
             let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
             source.setEventHandler {
-                _ = Darwin.kill(childPID, sig)
+                forwarder.handleSignal(sig)
             }
             source.resume()
             return source
