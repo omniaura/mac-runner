@@ -350,9 +350,11 @@ actor LeaseManager {
 
     private var leases: [UUID: ComputeLease] = [:]
     private var inFlightLeaseIDs: Set<UUID> = []
-    /// Number of VM hardware slots synchronously reserved by in-flight `requestLease` calls
-    /// before they reach `vmManager.startVM`, preventing actor reentrancy races past the 2-VM cap.
-    private var reservedInFlightSlots: Int = 0
+    /// In-flight VM hardware slot + resource reservations keyed by leaseID, held while a
+    /// lease is between admission and `startVM` completion. Keying by `leaseID` lets us
+    /// reconcile against `vmManager.activeSlotOccupancy()` without double-counting VMs that
+    /// have already transitioned to `.starting` inside `vmManager`.
+    private var reservedInFlightQuotas: [UUID: VMQuota] = [:]
     /// Rejected leases whose VM teardown failed and must be retried automatically by enforcement.
     private var pendingCleanupVMIDs: [UUID: UUID] = [:]
     private var lastProtectionSnapshot: HostProtectionSnapshot
@@ -416,6 +418,26 @@ actor LeaseManager {
         lastProtectionSnapshot.isManuallyPaused = paused
     }
 
+    /// Reconciles `vmManager` active slot occupancy with `LeaseManager`'s synchronous
+    /// `reservedInFlightQuotas` without double-counting VMs already in `.starting`.
+    private func reconciledOccupancy(
+        from occupancy: (maxSlots: Int, slots: [(leaseID: UUID?, vcpus: Int, memoryBytes: UInt64)])
+    ) -> (maxSlots: Int, occupiedSlots: Int, allocatedVCPUs: Int, allocatedMemoryBytes: UInt64) {
+        var occupiedSlots = reservedInFlightQuotas.count
+        var allocatedVCPUs = reservedInFlightQuotas.values.reduce(0) { $0 + $1.vcpus }
+        var allocatedMemoryBytes = reservedInFlightQuotas.values.reduce(UInt64(0)) { $0 &+ $1.memoryBytes }
+
+        for slot in occupancy.slots {
+            if let leaseID = slot.leaseID, reservedInFlightQuotas[leaseID] != nil {
+                continue
+            }
+            occupiedSlots += 1
+            allocatedVCPUs += slot.vcpus
+            allocatedMemoryBytes = allocatedMemoryBytes &+ slot.memoryBytes
+        }
+        return (occupancy.maxSlots, occupiedSlots, allocatedVCPUs, allocatedMemoryBytes)
+    }
+
     /// Evaluates whether a lease request can be admitted under the current host protection state,
     /// Apple Silicon 2-VM slot ceiling, and configured `SecurityTier` (fail-closed for Tier 2+).
     func evaluateAdmission(
@@ -425,8 +447,9 @@ actor LeaseManager {
         let snapshot = protection ?? lastProtectionSnapshot
         var reasons = snapshot.activeProtectionReasons()
 
-        let available = await vmManager.availableSlotCount()
-        if available - reservedInFlightSlots <= 0 {
+        let rawOccupancy = await vmManager.activeSlotOccupancy()
+        let occupancy = reconciledOccupancy(from: rawOccupancy)
+        if occupancy.occupiedSlots >= occupancy.maxSlots {
             reasons.append(.noAvailableVMSlots)
         }
 
@@ -479,14 +502,13 @@ actor LeaseManager {
         }
 
         // Enforce Gate 3 owner CPU/RAM headroom & per-VM APFS disk cap.
-        let activeResources = await vmManager.activeAllocatedResources()
         do {
             try snapshot.guardrails.validateAllocation(
                 request.vmProfile.quota,
                 hostPhysicalCPUs: vmManager.hostPhysicalCPUs,
                 hostMemoryBytes: vmManager.hostMemoryBytes,
-                currentlyAllocatedVCPUs: activeResources.vcpus,
-                currentlyAllocatedMemoryBytes: activeResources.memoryBytes
+                currentlyAllocatedVCPUs: occupancy.allocatedVCPUs,
+                currentlyAllocatedMemoryBytes: occupancy.allocatedMemoryBytes
             )
         } catch MacOSVMError.diskQuotaExceeded {
             reasons.append(.diskQuotaExceeded)
@@ -585,14 +607,14 @@ actor LeaseManager {
             return (rejected, receipt)
         }
 
-        // Synchronously reserve a slot after `evaluateAdmission` returns and re-verify
-        // capacity against BOTH vmManager's available slots AND LeaseManager's own synchronous
-        // (activeLeases + reservedInFlightSlots) count so concurrent `requestLease` tasks
-        // can never race past the 2-VM cap across `await` suspension points.
-        let summaryBeforeReserve = await vmManager.slotSummary()
-        let remainingAfterReservations = summaryBeforeReserve.availableSlots - reservedInFlightSlots
-        let localCommittedSlots = activeLeases().count + reservedInFlightSlots
-        guard remainingAfterReservations > 0 && localCommittedSlots < summaryBeforeReserve.maxSlots else {
+        // Synchronously reserve a slot & quota after `evaluateAdmission` returns, reconciling
+        // `vmManager` occupancy against `reservedInFlightQuotas` with zero double-counting so
+        // concurrent `requestLease` tasks can neither exceed the 2-VM / headroom cap nor falsely
+        // reject a valid 2nd lease while the 1st lease is still booting.
+        let rawOccupancyBeforeReserve = await vmManager.activeSlotOccupancy()
+        let reconciled = reconciledOccupancy(from: rawOccupancyBeforeReserve)
+        let localCommittedSlots = activeLeases().count + reservedInFlightQuotas.count
+        guard reconciled.occupiedSlots < reconciled.maxSlots && localCommittedSlots < reconciled.maxSlots else {
             let rejected = ComputeLease(
                 leaseID: request.leaseID,
                 tenantID: request.tenantID,
@@ -611,9 +633,40 @@ actor LeaseManager {
             return (rejected, receipt)
         }
 
-        reservedInFlightSlots += 1
+        do {
+            try snapshot.guardrails.validateAllocation(
+                request.vmProfile.quota,
+                hostPhysicalCPUs: vmManager.hostPhysicalCPUs,
+                hostMemoryBytes: vmManager.hostMemoryBytes,
+                currentlyAllocatedVCPUs: reconciled.allocatedVCPUs,
+                currentlyAllocatedMemoryBytes: reconciled.allocatedMemoryBytes
+            )
+        } catch {
+            let reason: LeaseRejectionReason = {
+                if case MacOSVMError.diskQuotaExceeded = error { return .diskQuotaExceeded }
+                return .hostHeadroomExceeded
+            }()
+            let rejected = ComputeLease(
+                leaseID: request.leaseID,
+                tenantID: request.tenantID,
+                workloadType: request.workloadType,
+                vmID: nil,
+                vmName: request.vmProfile.name,
+                status: .rejected,
+                admittedAt: snapshot.now,
+                expiresAt: snapshot.now,
+                completedAt: snapshot.now,
+                terminationReason: reason.rawValue,
+                rejectionReasons: [reason]
+            )
+            leases[rejected.leaseID] = rejected
+            let receipt = try signReceipt(for: rejected, issuedAt: snapshot.now)
+            return (rejected, receipt)
+        }
+
+        reservedInFlightQuotas[request.leaseID] = request.vmProfile.quota
         defer {
-            reservedInFlightSlots = max(0, reservedInFlightSlots - 1)
+            reservedInFlightQuotas.removeValue(forKey: request.leaseID)
         }
 
         // Provision & boot ephemeral macOS VM; destroy provisional VM if startup fails.

@@ -99,6 +99,16 @@ actor MacOSVMManager {
         return (vcpus, mem)
     }
 
+    /// Returns a single consistent snapshot of hardware slot cap and every active VM's
+    /// lease ID and resource quota, allowing callers like `LeaseManager` to reconcile
+    /// in-flight reservations without double-counting VMs already in `.starting`.
+    func activeSlotOccupancy() -> (maxSlots: Int, slots: [(leaseID: UUID?, vcpus: Int, memoryBytes: UInt64)]) {
+        let occupied = instances.values
+            .filter { $0.state.occupiesHardwareSlot }
+            .map { (leaseID: $0.leaseID, vcpus: $0.profile.quota.vcpus, memoryBytes: $0.profile.quota.memoryBytes) }
+        return (maxConcurrentVMs, occupied)
+    }
+
     /// Returns live APFS workspace disk usage in bytes for `id`.
     func workspaceDiskUsageBytes(for id: UUID) -> UInt64 {
         cloneManager.workspaceDiskUsageBytes(for: id)
