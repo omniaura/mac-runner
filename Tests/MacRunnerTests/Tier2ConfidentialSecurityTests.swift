@@ -347,7 +347,9 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
         let vmManager = MacOSVMManager(
             driver: InMemoryVMDriver(),
             cloneManager: APFSCloneManager(rootDirectory: vmRoot),
-            applyNetworkRulesDryRun: true
+            applyNetworkRulesDryRun: true,
+            hostPhysicalCPUs: 16,
+            hostMemoryBytes: 64 * 1_073_741_824
         )
         let attestService = HardwareAttestationService(storageDirectory: tempDir.appendingPathComponent("attest"), forceSoftwareFallback: true)
         let mockAntiTamper = MockAntiTamperGuard(debuggerAttached: false)
@@ -396,7 +398,12 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
             name: "tier1-vm-bad",
             baseImagePath: baseImageURL.path,
             quota: testQuota,
-            securityPolicy: .strictMultiTenant
+            securityPolicy: VMSecurityPolicy(
+                allowHostFolderMounts: false,
+                allowClipboardSharing: false,
+                wipeEphemeralDiskOnTeardown: true,
+                networkPolicy: .airGapped
+            )
         )
         let (badPolicyLease, _) = try await tier2Manager.requestLease(
             ComputeLeaseRequest(tenantID: "tenant-a", vmProfile: tier1Profile)

@@ -23,7 +23,7 @@ final class MacOSVMTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempDir)
     }
 
-    private func makeProfile(name: String, network: VMNetworkPolicy = .isolatedDefault) -> VMProfile {
+    private func makeProfile(name: String, network: VMNetworkPolicy = .egressTunnelDefault) -> VMProfile {
         VMProfile(
             name: name,
             baseImagePath: baseImageURL.path,

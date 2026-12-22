@@ -17,10 +17,59 @@ enum VMNetworkMode: String, Codable, Sendable, Equatable, CaseIterable {
     case none
 }
 
+/// Outbound egress routing policy for multi-tenant & Tier 2 macOS VMs (`egress_policy` on the wire).
+///
+/// The userspace `VZFileHandleNetworkDeviceAttachment` packet filter (blocking RFC1918, loopback,
+/// link-local, cloud metadata `169.254.169.254`, mDNS/SSDP, and SMTP 25/465/587) runs
+/// **unconditionally** across all egress policies — host `vmnet` NAT (`VZNATNetworkDeviceAttachment`)
+/// is never used as a fallback.
+enum EgressPolicy: String, Codable, Sendable, Equatable, CaseIterable {
+    /// Mandatory default: all allowed public traffic exits strictly via Ditto's Egress Relay;
+    /// zero host/home-IP exposure.
+    case dittoRelay = "ditto_relay"
+
+    /// Reserved future KYC-gated premium opt-in SKU; fail-closed rejected today (cannot be
+    /// enabled in `public_pool` or without server-signed KYC/attribution authorization).
+    case directResidential = "direct_residential"
+
+    /// Whether this policy is permitted to execute today without future KYC authorization.
+    var isCurrentlyAuthorized: Bool {
+        switch self {
+        case .dittoRelay:
+            return true
+        case .directResidential:
+            return false
+        }
+    }
+
+    func validateForCurrentRuntime() throws {
+        switch self {
+        case .dittoRelay:
+            return
+        case .directResidential:
+            throw MacOSVMError.securityPolicyViolation(
+                "egress_policy 'direct_residential' is reserved for future KYC-gated authorization and is fail-closed rejected today"
+            )
+        }
+    }
+}
+
 /// Supported egress tunnel providers for multi-tenant traffic routing.
 enum EgressTunnelProvider: String, Codable, Sendable, Equatable, CaseIterable {
+    case dittoRelay = "ditto-relay"
     case wireguard
     case custom
+}
+
+/// Virtualization.framework network attachment mode selected for a guest VM.
+enum VMNetworkAttachmentKind: String, Codable, Sendable, Equatable {
+    /// Air-gapped: zero network devices attached (`config.networkDevices = []`).
+    case none = "none"
+    /// Zero-LAN, zero-home-IP userspace bridge backed by `VZFileHandleNetworkDeviceAttachment`
+    /// over an `AF_UNIX`/`SOCK_DGRAM` `socketpair` + mandatory fail-closed Ditto Egress Relay.
+    case userspaceFileHandle = "userspace-file-handle"
+    /// Legacy host `vmnet` NAT (`VZNATNetworkDeviceAttachment`) — forbidden for multi-tenant & Tier 2 VMs.
+    case hostNAT = "host-nat"
 }
 
 /// Pluggable WireGuard / tunnel egress configuration (`egress_tunnel` in `.mac-runner.yml` / VM profile).
@@ -52,9 +101,23 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
         case configPath = "config-path"
     }
 
+    static let defaultDittoRelayEndpoint = "egress.ditto.network:443"
+
+    /// Default mandatory Ditto Egress Relay configuration for self-hostable multi-tenant & Tier 2 VMs.
+    static let defaultDittoRelay = EgressTunnelConfig(
+        provider: .dittoRelay,
+        interfaceName: "ditto0",
+        endpoint: defaultDittoRelayEndpoint,
+        publicKey: nil,
+        allowedIPs: ["0.0.0.0/0", "::/0"],
+        dnsServers: ["1.1.1.1", "9.9.9.9"],
+        mtu: 1420,
+        configPath: nil
+    )
+
     init(
-        provider: EgressTunnelProvider = .wireguard,
-        interfaceName: String,
+        provider: EgressTunnelProvider = .dittoRelay,
+        interfaceName: String = "ditto0",
         endpoint: String? = nil,
         publicKey: String? = nil,
         allowedIPs: [String] = ["0.0.0.0/0", "::/0"],
@@ -90,7 +153,13 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
                 "Invalid tunnel interface name '\(interfaceName)' (must match ^[a-z]{2,8}[0-9]{1,3}$ and not be loopback)"
             )
         }
-        if let endpoint, !endpoint.isEmpty {
+        if provider == .dittoRelay {
+            guard let endpoint, !endpoint.isEmpty, Self.isValidEndpoint(endpoint) else {
+                throw MacOSVMError.networkIsolationFailed(
+                    "Ditto Egress Relay requires a valid endpoint (host:port); fail-closed without fallback"
+                )
+            }
+        } else if let endpoint, !endpoint.isEmpty {
             guard Self.isValidEndpoint(endpoint) else {
                 throw MacOSVMError.networkIsolationFailed(
                     "Invalid tunnel endpoint '\(endpoint)' (expected host:port with port 1-65535 and no whitespace)"
@@ -209,9 +278,44 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
     var guestBridgeInterface: String
     /// Pluggable egress tunnel configuration (required when `mode == .egressTunnel`).
     var egressTunnel: EgressTunnelConfig?
+    /// Attach guest NIC via `VZFileHandleNetworkDeviceAttachment` userspace bridge (zero root `pfctl`,
+    /// zero host `vmnet` NAT) instead of `VZNATNetworkDeviceAttachment`. Mandatory for multi-tenant & Tier 2.
+    var useUserspaceBridge: Bool
+    /// Wire-level egress routing policy (`egress_policy`). Defaults to `.dittoRelay`;
+    /// `.directResidential` is modeled for future KYC-gated opt-in and fail-closed rejected today.
+    var egressPolicy: EgressPolicy
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case blockRFC1918
+        case blockLinkLocal
+        case blockMDNS
+        case blockCGNAT
+        case blockMulticast
+        case guestBridgeInterface
+        case egressTunnel
+        case useUserspaceBridge
+        case egressPolicy = "egress_policy"
+    }
 
     static let defaultGuestBridge = "bridge100"
 
+    /// Mandatory self-hostable default for Tier 2 & multi-tenant VMs: userspace
+    /// `VZFileHandleNetworkDeviceAttachment` bridge routing strictly through Ditto Egress Relay.
+    static let egressTunnelDefault = VMNetworkPolicy(
+        mode: .egressTunnel,
+        blockRFC1918: true,
+        blockLinkLocal: true,
+        blockMDNS: true,
+        blockCGNAT: true,
+        blockMulticast: true,
+        guestBridgeInterface: defaultGuestBridge,
+        egressTunnel: .defaultDittoRelay,
+        useUserspaceBridge: true,
+        egressPolicy: .dittoRelay
+    )
+
+    /// Legacy host-NAT + `pf` mode (rejected by multi-tenant & Tier 2 policy validation).
     static let isolatedDefault = VMNetworkPolicy(
         mode: .isolated,
         blockRFC1918: true,
@@ -220,7 +324,9 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         blockCGNAT: true,
         blockMulticast: true,
         guestBridgeInterface: defaultGuestBridge,
-        egressTunnel: nil
+        egressTunnel: nil,
+        useUserspaceBridge: false,
+        egressPolicy: .dittoRelay
     )
 
     static let airGapped = VMNetworkPolicy(
@@ -231,18 +337,34 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         blockCGNAT: true,
         blockMulticast: true,
         guestBridgeInterface: defaultGuestBridge,
-        egressTunnel: nil
+        egressTunnel: nil,
+        useUserspaceBridge: false,
+        egressPolicy: .dittoRelay
     )
 
+    /// Effective Virtualization.framework network device attachment kind.
+    var attachmentKind: VMNetworkAttachmentKind {
+        switch mode {
+        case .none:
+            return .none
+        case .egressTunnel:
+            return useUserspaceBridge ? .userspaceFileHandle : .hostNAT
+        case .isolated:
+            return .hostNAT
+        }
+    }
+
     init(
-        mode: VMNetworkMode = .isolated,
+        mode: VMNetworkMode = .egressTunnel,
         blockRFC1918: Bool = true,
         blockLinkLocal: Bool = true,
         blockMDNS: Bool = true,
         blockCGNAT: Bool = true,
         blockMulticast: Bool = true,
         guestBridgeInterface: String = VMNetworkPolicy.defaultGuestBridge,
-        egressTunnel: EgressTunnelConfig? = nil
+        egressTunnel: EgressTunnelConfig? = nil,
+        useUserspaceBridge: Bool? = nil,
+        egressPolicy: EgressPolicy = .dittoRelay
     ) {
         self.mode = mode
         self.blockRFC1918 = blockRFC1918
@@ -252,11 +374,14 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         self.blockMulticast = blockMulticast
         self.guestBridgeInterface = guestBridgeInterface
         self.egressTunnel = egressTunnel
+        self.useUserspaceBridge = useUserspaceBridge ?? (mode == .egressTunnel)
+        self.egressPolicy = egressPolicy
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try c.decodeIfPresent(VMNetworkMode.self, forKey: .mode) ?? .isolated
+        let decodedMode = try c.decodeIfPresent(VMNetworkMode.self, forKey: .mode) ?? .egressTunnel
+        mode = decodedMode
         blockRFC1918 = try c.decodeIfPresent(Bool.self, forKey: .blockRFC1918) ?? true
         blockLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .blockLinkLocal) ?? true
         blockMDNS = try c.decodeIfPresent(Bool.self, forKey: .blockMDNS) ?? true
@@ -264,9 +389,12 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
         blockMulticast = try c.decodeIfPresent(Bool.self, forKey: .blockMulticast) ?? true
         guestBridgeInterface = try c.decodeIfPresent(String.self, forKey: .guestBridgeInterface) ?? Self.defaultGuestBridge
         egressTunnel = try c.decodeIfPresent(EgressTunnelConfig.self, forKey: .egressTunnel)
+        useUserspaceBridge = try c.decodeIfPresent(Bool.self, forKey: .useUserspaceBridge) ?? (decodedMode == .egressTunnel)
+        egressPolicy = try c.decodeIfPresent(EgressPolicy.self, forKey: .egressPolicy) ?? .dittoRelay
     }
 
     func validate() throws {
+        try egressPolicy.validateForCurrentRuntime()
         guard EgressTunnelConfig.isValidInterfaceName(guestBridgeInterface) else {
             throw MacOSVMError.networkIsolationFailed("Invalid guest bridge interface '\(guestBridgeInterface)'")
         }
@@ -506,7 +634,10 @@ actor NetworkIsolationService {
     func applyPolicy(_ policy: VMNetworkPolicy, for vmID: UUID, dryRun: Bool = false) throws -> String {
         let rules = try PacketFilterRuleGenerator.generateRules(for: policy, vmID: vmID)
 
-        guard policy.mode != .none, !dryRun else {
+        // Air-gapped (.none) and userspace VZFileHandleNetworkDeviceAttachment bridge require
+        // ZERO root pfctl privileges — packet-level filtering and fail-closed relay routing
+        // happen directly in userspace inside UserspaceNetworkBridge.
+        guard policy.mode != .none, policy.attachmentKind != .userspaceFileHandle, !dryRun else {
             activePolicies[vmID] = policy
             return rules
         }
@@ -585,7 +716,7 @@ actor NetworkIsolationService {
             return
         }
 
-        if let previous, previous.mode != .none {
+        if let previous, previous.mode != .none, previous.attachmentKind != .userspaceFileHandle {
             let anchor = "\(PacketFilterRuleGenerator.anchorName)/\(vmID.uuidString)"
             let result = try executor.runPfctl(arguments: ["-a", anchor, "-F", "all"], stdin: nil)
             guard result.exitCode == 0 else {

@@ -513,14 +513,136 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
     var secureEnclaveAvailable: Bool
     var secureEnclaveKeyBacked: Bool
     var vmLockdownCompliant: Bool
+    /// True only when `VZFileHandleNetworkDeviceAttachment` userspace isolation is enforced
+    /// and host `vmnet` NAT (`VZNATNetworkDeviceAttachment`) is disabled.
+    var userspaceNetworkIsolated: Bool
+    /// True only when a fail-closed Ditto Egress Relay is configured and enforced (`ditto_relay`).
+    var egressRelayEnforced: Bool
+    /// Active wire-level egress routing policy (`ditto_relay` default; `direct_residential` rejected today).
+    var egressPolicy: EgressPolicy
+    /// True only when the worker runs as a non-root account separate from the interactive user or sandbox-confined.
+    var unprivilegedWorkerUser: Bool
+    /// True only when the worker process is actively confined inside a macOS Seatbelt sandbox.
+    var seatbeltSandboxActive: Bool
     /// Highest security tier this host satisfies without dev overrides.
     var highestEligibleTier: SecurityTier
     var tier2Eligible: Bool
     var tier2StrictMDMEligible: Bool
+    /// True when all 4 self-hostable isolation gates + `ditto_relay` egress policy are active for `public_pool`.
+    var publicPoolIsolationReady: Bool
     /// Explicit human- and machine-readable reasons blocking Tier 2 (or requested tier) eligibility.
     var blockingReasons: [String]
     /// Explicit reasons blocking Tier 2 Strict MDM eligibility.
     var strictMDMBlockingReasons: [String]
+    /// Explicit reasons blocking `public_pool` self-hostable isolation readiness.
+    var publicPoolBlockingReasons: [String]
+
+    init(
+        collectedAt: Date,
+        sip: SIPStatus,
+        ssv: SSVStatus,
+        bootSecurity: BootSecurityPolicy,
+        bootSecuritySource: String,
+        codeSignature: CodeSignaturePosture,
+        debuggerAttached: Bool,
+        denyAttachResult: DenyAttachResult,
+        mdm: MDMPosture,
+        secureEnclaveAvailable: Bool,
+        secureEnclaveKeyBacked: Bool,
+        vmLockdownCompliant: Bool,
+        userspaceNetworkIsolated: Bool = false,
+        egressRelayEnforced: Bool = false,
+        egressPolicy: EgressPolicy = .dittoRelay,
+        unprivilegedWorkerUser: Bool = false,
+        seatbeltSandboxActive: Bool = false,
+        highestEligibleTier: SecurityTier,
+        tier2Eligible: Bool,
+        tier2StrictMDMEligible: Bool,
+        publicPoolIsolationReady: Bool = false,
+        blockingReasons: [String],
+        strictMDMBlockingReasons: [String],
+        publicPoolBlockingReasons: [String] = []
+    ) {
+        self.collectedAt = collectedAt
+        self.sip = sip
+        self.ssv = ssv
+        self.bootSecurity = bootSecurity
+        self.bootSecuritySource = bootSecuritySource
+        self.codeSignature = codeSignature
+        self.debuggerAttached = debuggerAttached
+        self.denyAttachResult = denyAttachResult
+        self.mdm = mdm
+        self.secureEnclaveAvailable = secureEnclaveAvailable
+        self.secureEnclaveKeyBacked = secureEnclaveKeyBacked
+        self.vmLockdownCompliant = vmLockdownCompliant
+        self.userspaceNetworkIsolated = userspaceNetworkIsolated
+        self.egressRelayEnforced = egressRelayEnforced
+        self.egressPolicy = egressPolicy
+        self.unprivilegedWorkerUser = unprivilegedWorkerUser
+        self.seatbeltSandboxActive = seatbeltSandboxActive
+        self.highestEligibleTier = highestEligibleTier
+        self.tier2Eligible = tier2Eligible
+        self.tier2StrictMDMEligible = tier2StrictMDMEligible
+        self.publicPoolIsolationReady = publicPoolIsolationReady
+        self.blockingReasons = blockingReasons
+        self.strictMDMBlockingReasons = strictMDMBlockingReasons
+        self.publicPoolBlockingReasons = publicPoolBlockingReasons
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        collectedAt = try c.decode(Date.self, forKey: .collectedAt)
+        sip = try c.decode(SIPStatus.self, forKey: .sip)
+        ssv = try c.decode(SSVStatus.self, forKey: .ssv)
+        bootSecurity = try c.decode(BootSecurityPolicy.self, forKey: .bootSecurity)
+        bootSecuritySource = try c.decode(String.self, forKey: .bootSecuritySource)
+        codeSignature = try c.decode(CodeSignaturePosture.self, forKey: .codeSignature)
+        debuggerAttached = try c.decode(Bool.self, forKey: .debuggerAttached)
+        denyAttachResult = try c.decode(DenyAttachResult.self, forKey: .denyAttachResult)
+        mdm = try c.decode(MDMPosture.self, forKey: .mdm)
+        secureEnclaveAvailable = try c.decode(Bool.self, forKey: .secureEnclaveAvailable)
+        secureEnclaveKeyBacked = try c.decode(Bool.self, forKey: .secureEnclaveKeyBacked)
+        vmLockdownCompliant = try c.decode(Bool.self, forKey: .vmLockdownCompliant)
+        userspaceNetworkIsolated = try c.decodeIfPresent(Bool.self, forKey: .userspaceNetworkIsolated) ?? false
+        egressRelayEnforced = try c.decodeIfPresent(Bool.self, forKey: .egressRelayEnforced) ?? false
+        egressPolicy = try c.decodeIfPresent(EgressPolicy.self, forKey: .egressPolicy) ?? .dittoRelay
+        unprivilegedWorkerUser = try c.decodeIfPresent(Bool.self, forKey: .unprivilegedWorkerUser) ?? false
+        seatbeltSandboxActive = try c.decodeIfPresent(Bool.self, forKey: .seatbeltSandboxActive) ?? false
+        highestEligibleTier = try c.decode(SecurityTier.self, forKey: .highestEligibleTier)
+        tier2Eligible = try c.decode(Bool.self, forKey: .tier2Eligible)
+        tier2StrictMDMEligible = try c.decode(Bool.self, forKey: .tier2StrictMDMEligible)
+        publicPoolIsolationReady = try c.decodeIfPresent(Bool.self, forKey: .publicPoolIsolationReady) ?? false
+        blockingReasons = try c.decode([String].self, forKey: .blockingReasons)
+        strictMDMBlockingReasons = try c.decode([String].self, forKey: .strictMDMBlockingReasons)
+        publicPoolBlockingReasons = try c.decodeIfPresent([String].self, forKey: .publicPoolBlockingReasons) ?? []
+    }
+
+    /// Evaluates self-hostable `public_pool` isolation blocking reasons deterministically.
+    static func computePublicPoolBlockingReasons(
+        userspaceNetworkIsolated: Bool,
+        egressRelayEnforced: Bool,
+        egressPolicy: EgressPolicy,
+        unprivilegedWorkerUser: Bool,
+        seatbeltSandboxActive: Bool
+    ) -> [String] {
+        var reasons: [String] = []
+        if !userspaceNetworkIsolated {
+            reasons.append("userspace-network-isolation-not-enforced")
+        }
+        if !egressRelayEnforced {
+            reasons.append("egress-relay-not-enforced")
+        }
+        if !egressPolicy.isCurrentlyAuthorized || egressPolicy != .dittoRelay {
+            reasons.append("egress-policy-not-authorized-for-public-pool:\(egressPolicy.rawValue)")
+        }
+        if !unprivilegedWorkerUser {
+            reasons.append("unprivileged-worker-user-not-enforced")
+        }
+        if !seatbeltSandboxActive {
+            reasons.append("seatbelt-sandbox-not-active")
+        }
+        return reasons
+    }
 
     /// Evaluates whether this host posture satisfies `targetTier` (with optional pinned Team ID).
     func blockingReasons(
@@ -664,6 +786,11 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable: Bool,
         secureEnclaveKeyBacked: Bool,
         vmLockdownCompliant: Bool = true,
+        userspaceNetworkIsolated: Bool = false,
+        egressRelayEnforced: Bool = false,
+        egressPolicy: EgressPolicy = .dittoRelay,
+        unprivilegedWorkerUser: Bool = false,
+        seatbeltSandboxActive: Bool = false,
         expectedTeamID: String? = nil
     ) -> HostSecurityPosture {
         let tier2Reasons = computeBlockingReasons(
@@ -690,6 +817,13 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             targetTier: .tier2StrictMDM,
             expectedTeamID: expectedTeamID
         )
+        let publicPoolReasons = computePublicPoolBlockingReasons(
+            userspaceNetworkIsolated: userspaceNetworkIsolated,
+            egressRelayEnforced: egressRelayEnforced,
+            egressPolicy: egressPolicy,
+            unprivilegedWorkerUser: unprivilegedWorkerUser,
+            seatbeltSandboxActive: seatbeltSandboxActive
+        )
 
         let tier2OK = tier2Reasons.isEmpty
         let strictOK = strictReasons.isEmpty
@@ -708,11 +842,18 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             secureEnclaveAvailable: secureEnclaveAvailable,
             secureEnclaveKeyBacked: secureEnclaveKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            userspaceNetworkIsolated: userspaceNetworkIsolated,
+            egressRelayEnforced: egressRelayEnforced,
+            egressPolicy: egressPolicy,
+            unprivilegedWorkerUser: unprivilegedWorkerUser,
+            seatbeltSandboxActive: seatbeltSandboxActive,
             highestEligibleTier: highest,
             tier2Eligible: tier2OK,
             tier2StrictMDMEligible: strictOK,
+            publicPoolIsolationReady: publicPoolReasons.isEmpty,
             blockingReasons: tier2Reasons,
-            strictMDMBlockingReasons: strictReasons
+            strictMDMBlockingReasons: strictReasons,
+            publicPoolBlockingReasons: publicPoolReasons
         )
     }
 }
@@ -727,6 +868,7 @@ enum HostSecurityVerifier {
         antiTamper: any AntiTamperChecking = AntiTamperGuard(),
         enforceDenyAttach: Bool = false,
         vmLockdownCompliant: Bool = true,
+        networkPolicy: VMNetworkPolicy? = nil,
         expectedTeamID: String? = nil,
         mdmAttestationCertPath: String? = nil,
         mdmPinnedRootCertPath: String? = nil,
@@ -755,6 +897,25 @@ enum HostSecurityVerifier {
             seKeyBacked = false
         }
 
+        // Resolve effective VM network isolation policy (never claims userspace isolation unless enforced).
+        let effectiveNetPolicy: VMNetworkPolicy
+        if let explicit = networkPolicy {
+            effectiveNetPolicy = explicit
+        } else if let savedCompute = try? ConfigService().loadConfig().settings.compute,
+                  let savedPolicy = try? savedCompute.effectiveNetworkPolicy() {
+            effectiveNetPolicy = savedPolicy
+        } else {
+            effectiveNetPolicy = .egressTunnelDefault
+        }
+
+        let userspaceNetIsolated = (effectiveNetPolicy.attachmentKind == .userspaceFileHandle)
+        let relayEnforced = userspaceNetIsolated &&
+            effectiveNetPolicy.mode == .egressTunnel &&
+            effectiveNetPolicy.egressPolicy == .dittoRelay &&
+            (effectiveNetPolicy.egressTunnel?.endpoint?.isEmpty == false)
+        let seatbeltActive = WorkerSandbox.isCurrentProcessSandboxed()
+        let unprivilegedUser = WorkerSandbox.isUnprivilegedWorkerUser(seatbeltActive: seatbeltActive)
+
         return HostSecurityPosture.build(
             collectedAt: Date(),
             sip: sip,
@@ -767,23 +928,32 @@ enum HostSecurityVerifier {
             mdm: mdm,
             secureEnclaveAvailable: seAvailable,
             secureEnclaveKeyBacked: seKeyBacked,
-            vmLockdownCompliant: vmLockdownCompliant,
+            vmLockdownCompliant: vmLockdownCompliant && effectiveNetPolicy.attachmentKind != .hostNAT,
+            userspaceNetworkIsolated: userspaceNetIsolated,
+            egressRelayEnforced: relayEnforced,
+            egressPolicy: effectiveNetPolicy.egressPolicy,
+            unprivilegedWorkerUser: unprivilegedUser,
+            seatbeltSandboxActive: seatbeltActive,
             expectedTeamID: expectedTeamID
         )
     }
 
-    // MARK: - 1. Direct Kernel SIP Check
-
-    static func checkSIP() -> SIPStatus {
-        var kernelConfig: UInt32?
+    private static func readKernelCSRConfig() -> UInt32? {
         if let handle = dlopen(nil, RTLD_NOW),
            let sym = dlsym(handle, "csr_get_active_config") {
             let fn = unsafeBitCast(sym, to: CSRGetActiveConfigFn.self)
             var config: UInt32 = 0
             if fn(&config) == 0 {
-                kernelConfig = config
+                return config
             }
         }
+        return nil
+    }
+
+    // MARK: - 1. Direct Kernel SIP Check
+
+    static func checkSIP() -> SIPStatus {
+        let kernelConfig = readKernelCSRConfig()
 
         let csrutil = runTool("/usr/bin/csrutil", arguments: ["status"])
         let csrutilOut = csrutil.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -825,13 +995,27 @@ enum HostSecurityVerifier {
     static func checkSSV() -> SSVStatus {
         let res = runTool("/usr/bin/csrutil", arguments: ["authenticated-root", "status"])
         let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authRootEnabled = res.exitCode == 0 &&
-            out.localizedCaseInsensitiveContains("enabled") &&
-            !out.localizedCaseInsensitiveContains("disabled")
 
-        // Check `/` mount via statfs + `/sbin/mount` to verify sealed APFS snapshot.
+        // Direct XNU kernel volume-seal capability query (works inside strict Seatbelt sandboxes
+        // where DiskArbitration / storagekitd / `/sbin/mount` are intentionally denied).
+        struct VolCapBuf {
+            var length: UInt32 = 0
+            var capabilities: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+            var valid: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+        }
+        var attrs = attrlist()
+        attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrs.volattr = UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_CAPABILITIES)
+        var volCapBuf = VolCapBuf()
+        let kernelVolumeSealed = getattrlist("/", &attrs, &volCapBuf, MemoryLayout<VolCapBuf>.size, 0) == 0 &&
+            volCapBuf.length >= UInt32(MemoryLayout<VolCapBuf>.size) &&
+            (volCapBuf.valid.0 & UInt32(VOL_CAP_FMT_SEALED)) != 0 &&
+            (volCapBuf.capabilities.0 & UInt32(VOL_CAP_FMT_SEALED)) != 0
+
+        // Direct XNU `statfs("/")` check for read-only APFS snapshot root.
         var rootSource: String?
         var isReadOnlyAPFS = false
+        var isReadOnlyAPFSSnapshot = false
         var fs = statfs()
         if statfs("/", &fs) == 0 {
             let fsType = withUnsafePointer(to: &fs.f_fstypename) { ptr in
@@ -841,30 +1025,98 @@ enum HostSecurityVerifier {
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
             rootSource = mntFrom
-            let isReadOnly = (Int32(fs.f_flags) & MNT_RDONLY) != 0
+            let flags = UInt32(bitPattern: Int32(fs.f_flags))
+            let isReadOnly = (flags & UInt32(MNT_RDONLY)) != 0
+            let isSnapshot = (flags & UInt32(MNT_SNAPSHOT)) != 0
             isReadOnlyAPFS = (fsType.lowercased() == "apfs") && isReadOnly
+            isReadOnlyAPFSSnapshot = isReadOnlyAPFS && isSnapshot
         }
 
         let mountRes = runTool("/sbin/mount", arguments: [])
-        let rootMountLine = mountRes.output
-            .split(separator: "\n")
-            .first { $0.contains(" on / (") }
-            .map(String.init)
+        let rootMountLine = mountRes.exitCode == 0
+            ? mountRes.output
+                .split(separator: "\n")
+                .first { $0.contains(" on / (") }
+                .map(String.init)
+            : nil
 
         let sealedFlagInMount = rootMountLine?.localizedCaseInsensitiveContains("sealed") == true
         let readOnlyAPFSInMount = rootMountLine.map {
             $0.localizedCaseInsensitiveContains("apfs") && $0.localizedCaseInsensitiveContains("read-only")
         } ?? false
 
+        return evaluateSSV(
+            csrutilExitCode: res.exitCode,
+            csrutilOutput: out,
+            kernelCSRConfig: readKernelCSRConfig(),
+            kernelVolumeSealed: kernelVolumeSealed,
+            isReadOnlyAPFS: isReadOnlyAPFS,
+            isReadOnlyAPFSSnapshot: isReadOnlyAPFSSnapshot,
+            sealedFlagInMount: sealedFlagInMount,
+            readOnlyAPFSInMount: readOnlyAPFSInMount,
+            rootSource: rootSource
+        )
+    }
+
+    /// Pure fail-closed SSV combiner combining `csrutil` cross-check with kernel-native
+    /// `getattrlist(VOL_CAP_FMT_SEALED)`, `statfs(MNT_RDONLY|MNT_SNAPSHOT)`, and `csr_get_active_config`.
+    static func evaluateSSV(
+        csrutilExitCode: Int32,
+        csrutilOutput: String,
+        kernelCSRConfig: UInt32?,
+        kernelVolumeSealed: Bool,
+        isReadOnlyAPFS: Bool,
+        isReadOnlyAPFSSnapshot: Bool,
+        sealedFlagInMount: Bool,
+        readOnlyAPFSInMount: Bool,
+        rootSource: String?
+    ) -> SSVStatus {
+        let csrAllowUnauthenticatedRoot: UInt32 = 0x0800
+        let csrutilSaysDisabled = csrutilExitCode == 0 &&
+            csrutilOutput.localizedCaseInsensitiveContains("disabled")
+        let csrutilSaysEnabled = csrutilExitCode == 0 &&
+            csrutilOutput.localizedCaseInsensitiveContains("enabled") &&
+            !csrutilSaysDisabled
+        let kernelCSRAllowsUnauthRoot = kernelCSRConfig.map { ($0 & csrAllowUnauthenticatedRoot) != 0 } ?? false
+        let kernelAuthRootVerified = kernelCSRConfig != nil &&
+            !kernelCSRAllowsUnauthRoot &&
+            kernelVolumeSealed &&
+            isReadOnlyAPFSSnapshot
+
+        // Fail closed if either csrutil explicitly reports disabled or kernel CSR has
+        // CSR_ALLOW_UNAUTHENTICATED_ROOT (0x0800) set.
+        let authRootEnabled: Bool
+        if csrutilSaysDisabled || kernelCSRAllowsUnauthRoot {
+            authRootEnabled = false
+        } else {
+            authRootEnabled = csrutilSaysEnabled || kernelAuthRootVerified
+        }
+
         // On macOS 11+ Apple Silicon, `/` is mounted with `(apfs, sealed, local, read-only, ...)`
         // from a snapshot device (e.g. `/dev/disk3s1s1`).
-        let rootSealed = sealedFlagInMount || (authRootEnabled && isReadOnlyAPFS && readOnlyAPFSInMount)
+        let rootSealed: Bool
+        if csrutilSaysDisabled || kernelCSRAllowsUnauthRoot {
+            rootSealed = false
+        } else {
+            rootSealed = sealedFlagInMount ||
+                (kernelVolumeSealed && isReadOnlyAPFSSnapshot) ||
+                (authRootEnabled && isReadOnlyAPFS && readOnlyAPFSInMount)
+        }
+
+        let statusOutput: String?
+        if csrutilExitCode == 0 && !csrutilOutput.isEmpty {
+            statusOutput = csrutilOutput
+        } else if kernelAuthRootVerified, let cfg = kernelCSRConfig {
+            statusOutput = "kernel-verified(VOL_CAP_FMT_SEALED+MNT_SNAPSHOT+csr=0x\(String(cfg, radix: 16)))"
+        } else {
+            statusOutput = csrutilOutput.isEmpty ? nil : csrutilOutput
+        }
 
         return SSVStatus(
             authenticatedRootEnabled: authRootEnabled,
             rootMountedFromSealedSnapshot: rootSealed,
             rootMountSource: rootSource,
-            statusOutput: out.isEmpty ? nil : out
+            statusOutput: statusOutput
         )
     }
 

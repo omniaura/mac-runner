@@ -503,6 +503,10 @@ struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
     var allowedBinarySHA256s: Set<String>?
     /// Always reject `devOverride == true` reports in production verification.
     var rejectDevOverrides: Bool
+    /// When `true` (e.g. Ditto `public_pool` admission), requires all self-hostable isolation gates:
+    /// `userspaceNetworkIsolated`, `egressRelayEnforced`, `egressPolicy == .dittoRelay`,
+    /// `unprivilegedWorkerUser`, and `seatbeltSandboxActive`.
+    var requireSelfHostableIsolation: Bool
 
     static let tier2Confidential = Tier2VerificationPolicy(
         requiredTier: .tier2Confidential,
@@ -512,12 +516,28 @@ struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
         requireVerifiedFullBootSecurity: false,
         expectedTeamID: nil,
         allowedBinarySHA256s: nil,
-        rejectDevOverrides: true
+        rejectDevOverrides: true,
+        requireSelfHostableIsolation: false
+    )
+
+    /// Self-hostable `public_pool` admission policy: Tier 2 Confidential + userspace network bridge +
+    /// mandatory Ditto Egress Relay (`ditto_relay`) + unprivileged worker user + active Seatbelt sandbox.
+    static let publicPoolTier2 = Tier2VerificationPolicy(
+        requiredTier: .tier2Confidential,
+        maxReportAgeSeconds: 300,
+        allowedFutureSkewSeconds: 30,
+        requireSecureEnclaveKey: true,
+        requireVerifiedFullBootSecurity: false,
+        expectedTeamID: nil,
+        allowedBinarySHA256s: nil,
+        rejectDevOverrides: true,
+        requireSelfHostableIsolation: true
     )
 
     static func tier2StrictMDM(
         expectedTeamID: String,
-        allowedBinarySHA256s: Set<String>? = nil
+        allowedBinarySHA256s: Set<String>? = nil,
+        requireSelfHostableIsolation: Bool = false
     ) -> Tier2VerificationPolicy {
         Tier2VerificationPolicy(
             requiredTier: .tier2StrictMDM,
@@ -527,7 +547,8 @@ struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
             requireVerifiedFullBootSecurity: true,
             expectedTeamID: expectedTeamID,
             allowedBinarySHA256s: allowedBinarySHA256s,
-            rejectDevOverrides: true
+            rejectDevOverrides: true,
+            requireSelfHostableIsolation: requireSelfHostableIsolation
         )
     }
 
@@ -539,7 +560,8 @@ struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
         requireVerifiedFullBootSecurity: Bool = false,
         expectedTeamID: String? = nil,
         allowedBinarySHA256s: Set<String>? = nil,
-        rejectDevOverrides: Bool = true
+        rejectDevOverrides: Bool = true,
+        requireSelfHostableIsolation: Bool = false
     ) {
         self.requiredTier = requiredTier
         self.maxReportAgeSeconds = max(1, maxReportAgeSeconds)
@@ -549,6 +571,7 @@ struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
         self.expectedTeamID = expectedTeamID
         self.allowedBinarySHA256s = allowedBinarySHA256s
         self.rejectDevOverrides = rejectDevOverrides
+        self.requireSelfHostableIsolation = requireSelfHostableIsolation
     }
 }
 
@@ -631,6 +654,17 @@ enum Tier2AttestationVerifier {
                 expectedTeamID: policy.expectedTeamID
             )
             failures.append(contentsOf: postureBlocks)
+
+            if policy.requireSelfHostableIsolation {
+                let isolationBlocks = HostSecurityPosture.computePublicPoolBlockingReasons(
+                    userspaceNetworkIsolated: posture.userspaceNetworkIsolated,
+                    egressRelayEnforced: posture.egressRelayEnforced,
+                    egressPolicy: posture.egressPolicy,
+                    unprivilegedWorkerUser: posture.unprivilegedWorkerUser,
+                    seatbeltSandboxActive: posture.seatbeltSandboxActive
+                )
+                failures.append(contentsOf: isolationBlocks)
+            }
 
             if policy.requireVerifiedFullBootSecurity && posture.bootSecurity != .fullSecurity {
                 failures.append("boot-security-not-verified-full:\(posture.bootSecurity.rawValue)")

@@ -10,10 +10,10 @@ enum MacOSVMConstants {
     /// paravirtualized Metal GPU & Apple Silicon compute workloads.
     static let minimumGuestMacOSMajorVersion = 14
 
-    /// Default conservative multi-tenant resource quotas.
+    /// Default conservative multi-tenant resource quotas (32 GiB APFS disk cap default).
     static let defaultVCPUs = 4
     static let defaultMemoryBytes: UInt64 = 8 * 1_073_741_824       // 8 GiB
-    static let defaultDiskBytes: UInt64 = 64 * 1_073_741_824        // 64 GiB
+    static let defaultDiskBytes: UInt64 = 32 * 1_073_741_824        // 32 GiB
 
     static let minimumVCPUs = 2
     static let maximumVCPUs = 64
@@ -98,7 +98,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         allowHostFolderMounts: false,
         allowClipboardSharing: false,
         wipeEphemeralDiskOnTeardown: true,
-        networkPolicy: .isolatedDefault,
+        networkPolicy: .egressTunnelDefault,
         allowSerialConsoleLogging: true,
         allowHostFramebufferCapture: true,
         requireInGuestEncryptedStorage: false,
@@ -107,11 +107,12 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
     )
 
     /// Tier 2 Confidential VM lockdown preset ("Operators can't fuck with renters").
+    /// Defaults to `.egressTunnelDefault` (`VZFileHandleNetworkDeviceAttachment` + Ditto Egress Relay).
     static let tier2Confidential = VMSecurityPolicy(
         allowHostFolderMounts: false,
         allowClipboardSharing: false,
         wipeEphemeralDiskOnTeardown: true,
-        networkPolicy: .isolatedDefault,
+        networkPolicy: .egressTunnelDefault,
         allowSerialConsoleLogging: false,
         allowHostFramebufferCapture: false,
         requireInGuestEncryptedStorage: true,
@@ -126,7 +127,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
             allowHostFolderMounts: false,
             allowClipboardSharing: false,
             wipeEphemeralDiskOnTeardown: true,
-            networkPolicy: VMNetworkPolicy(mode: .egressTunnel, egressTunnel: egressTunnel),
+            networkPolicy: VMNetworkPolicy(mode: .egressTunnel, egressTunnel: egressTunnel, useUserspaceBridge: true),
             allowSerialConsoleLogging: false,
             allowHostFramebufferCapture: false,
             requireInGuestEncryptedStorage: true,
@@ -139,7 +140,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         allowHostFolderMounts: Bool = false,
         allowClipboardSharing: Bool = false,
         wipeEphemeralDiskOnTeardown: Bool = true,
-        networkPolicy: VMNetworkPolicy = .isolatedDefault,
+        networkPolicy: VMNetworkPolicy = .egressTunnelDefault,
         allowSerialConsoleLogging: Bool = true,
         allowHostFramebufferCapture: Bool = true,
         requireInGuestEncryptedStorage: Bool = false,
@@ -162,7 +163,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         allowHostFolderMounts = try c.decodeIfPresent(Bool.self, forKey: .allowHostFolderMounts) ?? false
         allowClipboardSharing = try c.decodeIfPresent(Bool.self, forKey: .allowClipboardSharing) ?? false
         wipeEphemeralDiskOnTeardown = try c.decodeIfPresent(Bool.self, forKey: .wipeEphemeralDiskOnTeardown) ?? true
-        networkPolicy = try c.decodeIfPresent(VMNetworkPolicy.self, forKey: .networkPolicy) ?? .isolatedDefault
+        networkPolicy = try c.decodeIfPresent(VMNetworkPolicy.self, forKey: .networkPolicy) ?? .egressTunnelDefault
         allowSerialConsoleLogging = try c.decodeIfPresent(Bool.self, forKey: .allowSerialConsoleLogging) ?? true
         allowHostFramebufferCapture = try c.decodeIfPresent(Bool.self, forKey: .allowHostFramebufferCapture) ?? true
         requireInGuestEncryptedStorage = try c.decodeIfPresent(Bool.self, forKey: .requireInGuestEncryptedStorage) ?? false
@@ -170,11 +171,12 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         secureWipeOnTeardown = try c.decodeIfPresent(Bool.self, forKey: .secureWipeOnTeardown) ?? false
     }
 
-    /// True when all Tier 2 VM lockdown invariants are satisfied.
+    /// True when all Tier 2 VM lockdown invariants are satisfied (including zero host NAT).
     var isTier2LockdownCompliant: Bool {
         !allowHostFolderMounts &&
             !allowClipboardSharing &&
             wipeEphemeralDiskOnTeardown &&
+            networkPolicy.attachmentKind != .hostNAT &&
             !allowSerialConsoleLogging &&
             !allowHostFramebufferCapture &&
             requireInGuestEncryptedStorage &&
@@ -190,11 +192,21 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
             throw MacOSVMError.securityPolicyViolation("Clipboard sharing is forbidden in multi-tenant macOS VMs")
         }
         try networkPolicy.validate()
+        guard networkPolicy.attachmentKind != .hostNAT else {
+            throw MacOSVMError.securityPolicyViolation(
+                "VZNATNetworkDeviceAttachment (host vmnet NAT / isolated mode) is unconditionally forbidden in multi-tenant and Tier 2 VMs; use egress-tunnel (VZFileHandleNetworkDeviceAttachment) or none (air-gapped)"
+            )
+        }
     }
 
     /// Strict validation for Tier 2 Confidential leases.
     func validateForTier2Confidential(requireEgressTunnel: Bool = false) throws {
         try validateForMultiTenant()
+        guard networkPolicy.attachmentKind != .hostNAT else {
+            throw MacOSVMError.securityPolicyViolation(
+                "VZNATNetworkDeviceAttachment is unconditionally forbidden in Tier 2 confidential VMs"
+            )
+        }
         guard !allowSerialConsoleLogging else {
             throw MacOSVMError.securityPolicyViolation("Serial console logging to host is forbidden in Tier 2 confidential VMs")
         }
@@ -422,6 +434,8 @@ enum MacOSVMError: LocalizedError, Equatable {
     case driverError(String)
     case networkIsolationFailed(String)
     case foreignProcessOwner(name: String, ownerPID: Int32)
+    case diskQuotaExceeded(usedBytes: UInt64, limitBytes: UInt64)
+    case hostHeadroomExceeded(String)
 
     var errorDescription: String? {
         switch self {
@@ -455,6 +469,10 @@ enum MacOSVMError: LocalizedError, Equatable {
             return "Network isolation failed: \(msg)"
         case .foreignProcessOwner(let name, let ownerPID):
             return "VM '\(name)' is currently owned by active process PID \(ownerPID); stop it from the owning process first"
+        case .diskQuotaExceeded(let usedBytes, let limitBytes):
+            return "VM ephemeral disk usage (\(usedBytes) bytes) exceeded quota cap (\(limitBytes) bytes)"
+        case .hostHeadroomExceeded(let msg):
+            return "Host headroom policy exceeded: \(msg)"
         }
     }
 }

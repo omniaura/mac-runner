@@ -317,9 +317,183 @@ struct SecurityCheckReport: Codable, Sendable, Equatable {
     var satisfied: Bool
     var highestEligibleTier: SecurityTier
     var blockingReasons: [String]
+    var userspaceNetworkIsolated: Bool
+    var egressRelayEnforced: Bool
+    var egressPolicy: EgressPolicy
+    var unprivilegedWorkerUser: Bool
+    var seatbeltSandboxActive: Bool
+    var publicPoolIsolationReady: Bool
+    var publicPoolBlockingReasons: [String]
     var posture: HostSecurityPosture
 
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
+
+    init(
+        schemaVersion: Int = SecurityCheckReport.currentSchemaVersion,
+        requestedTier: SecurityTier,
+        satisfied: Bool,
+        highestEligibleTier: SecurityTier,
+        blockingReasons: [String],
+        posture: HostSecurityPosture
+    ) {
+        self.schemaVersion = schemaVersion
+        self.requestedTier = requestedTier
+        self.satisfied = satisfied
+        self.highestEligibleTier = highestEligibleTier
+        self.blockingReasons = blockingReasons
+        self.userspaceNetworkIsolated = posture.userspaceNetworkIsolated
+        self.egressRelayEnforced = posture.egressRelayEnforced
+        self.egressPolicy = posture.egressPolicy
+        self.unprivilegedWorkerUser = posture.unprivilegedWorkerUser
+        self.seatbeltSandboxActive = posture.seatbeltSandboxActive
+        self.publicPoolIsolationReady = posture.publicPoolIsolationReady
+        self.publicPoolBlockingReasons = posture.publicPoolBlockingReasons
+        self.posture = posture
+    }
+}
+
+/// Parsed `mac-runner sandbox-profile` arguments.
+struct SandboxProfileCommand: Equatable {
+    var leaseDataRoot: String = WorkerSandboxConfig.defaultLeaseDataRoot
+    var serviceUser: String = WorkerSandboxConfig.defaultServiceUser
+    var egressRelayEndpoint: String = WorkerSandboxConfig.defaultEgressRelayEndpoint
+    var controlPlaneEndpoint: String = WorkerSandboxConfig.defaultControlPlaneEndpoint
+    var workerBinaryPath: String = WorkerSandboxConfig.defaultBinaryPath
+    var allowLoopbackIPC: Bool = false
+    var outputPath: String?
+
+    static let usage = """
+    Usage: mac-runner sandbox-profile [--lease-root <path>] [--user <name>]
+                                      [--egress-relay <host:port>] [--control-plane <host:port>]
+                                      [--binary <path>] [--allow-loopback-ipc] [--output <path>]
+    """
+
+    static func parse(_ args: [String]) -> Result<SandboxProfileCommand, CLIParseError> {
+        var cmd = SandboxProfileCommand()
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--lease-root":
+                guard i + 1 < args.count else { return .failure(.message("--lease-root requires a path")) }
+                cmd.leaseDataRoot = args[i + 1]
+                i += 2
+            case "--user":
+                guard i + 1 < args.count else { return .failure(.message("--user requires a service username")) }
+                cmd.serviceUser = args[i + 1]
+                i += 2
+            case "--egress-relay", "--relay":
+                guard i + 1 < args.count else { return .failure(.message("\(args[i]) requires host:port")) }
+                cmd.egressRelayEndpoint = args[i + 1]
+                i += 2
+            case "--control-plane":
+                guard i + 1 < args.count else { return .failure(.message("--control-plane requires host:port")) }
+                cmd.controlPlaneEndpoint = args[i + 1]
+                i += 2
+            case "--binary":
+                guard i + 1 < args.count else { return .failure(.message("--binary requires an executable path")) }
+                cmd.workerBinaryPath = args[i + 1]
+                i += 2
+            case "--allow-loopback-ipc":
+                cmd.allowLoopbackIPC = true
+                i += 1
+            case "--output", "-o":
+                guard i + 1 < args.count else { return .failure(.message("\(args[i]) requires a file path")) }
+                cmd.outputPath = args[i + 1]
+                i += 2
+            default:
+                return .failure(.message("Unknown option '\(args[i])'"))
+            }
+        }
+        return .success(cmd)
+    }
+
+    func toSandboxConfig() -> WorkerSandboxConfig {
+        WorkerSandboxConfig(
+            leaseDataRoot: leaseDataRoot,
+            serviceUser: serviceUser,
+            egressRelayEndpoint: egressRelayEndpoint,
+            controlPlaneEndpoint: controlPlaneEndpoint,
+            workerBinaryPath: workerBinaryPath,
+            allowLoopbackIPC: allowLoopbackIPC
+        )
+    }
+}
+
+/// Parsed `mac-runner install-daemon` arguments.
+struct InstallDaemonCommand: Equatable {
+    var serviceUser: String = WorkerSandboxConfig.defaultServiceUser
+    var leaseDataRoot: String = WorkerSandboxConfig.defaultLeaseDataRoot
+    var egressRelayEndpoint: String = WorkerSandboxConfig.defaultEgressRelayEndpoint
+    var controlPlaneEndpoint: String = WorkerSandboxConfig.defaultControlPlaneEndpoint
+    var workerBinaryPath: String = WorkerSandboxConfig.defaultBinaryPath
+    var daemonLabel: String = WorkerSandboxConfig.defaultDaemonLabel
+    var sandbox: Bool = true
+    var outputDir: String?
+    var json: Bool = false
+
+    static let usage = """
+    Usage: mac-runner install-daemon [--user _dittocompute] [--lease-root <path>]
+                                     [--egress-relay <host:port>] [--control-plane <host:port>]
+                                     [--binary <path>] [--label <launchd-label>] [--sandbox]
+                                     [--output-dir <dir>] [--json]
+    """
+
+    static func parse(_ args: [String]) -> Result<InstallDaemonCommand, CLIParseError> {
+        var cmd = InstallDaemonCommand()
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--user":
+                guard i + 1 < args.count else { return .failure(.message("--user requires a service username")) }
+                cmd.serviceUser = args[i + 1]
+                i += 2
+            case "--lease-root":
+                guard i + 1 < args.count else { return .failure(.message("--lease-root requires a path")) }
+                cmd.leaseDataRoot = args[i + 1]
+                i += 2
+            case "--egress-relay", "--relay":
+                guard i + 1 < args.count else { return .failure(.message("\(args[i]) requires host:port")) }
+                cmd.egressRelayEndpoint = args[i + 1]
+                i += 2
+            case "--control-plane":
+                guard i + 1 < args.count else { return .failure(.message("--control-plane requires host:port")) }
+                cmd.controlPlaneEndpoint = args[i + 1]
+                i += 2
+            case "--binary":
+                guard i + 1 < args.count else { return .failure(.message("--binary requires an executable path")) }
+                cmd.workerBinaryPath = args[i + 1]
+                i += 2
+            case "--label":
+                guard i + 1 < args.count else { return .failure(.message("--label requires a LaunchDaemon label")) }
+                cmd.daemonLabel = args[i + 1]
+                i += 2
+            case "--sandbox":
+                cmd.sandbox = true
+                i += 1
+            case "--output-dir", "-o":
+                guard i + 1 < args.count else { return .failure(.message("\(args[i]) requires a directory path")) }
+                cmd.outputDir = args[i + 1]
+                i += 2
+            case "--json":
+                cmd.json = true
+                i += 1
+            default:
+                return .failure(.message("Unknown option '\(args[i])'"))
+            }
+        }
+        return .success(cmd)
+    }
+
+    func toSandboxConfig() -> WorkerSandboxConfig {
+        WorkerSandboxConfig(
+            leaseDataRoot: leaseDataRoot,
+            serviceUser: serviceUser,
+            egressRelayEndpoint: egressRelayEndpoint,
+            controlPlaneEndpoint: controlPlaneEndpoint,
+            workerBinaryPath: workerBinaryPath,
+            allowLoopbackIPC: true
+        )
+    }
 }
 
 /// Parsed `mac-runner probe` arguments.
@@ -370,10 +544,14 @@ struct SidecarCommand: Equatable {
     var parentPID: pid_t?
     var operatingMode: NodeOperatingMode = .idleOnly
     var expectedTeamID: String?
+    var sandbox: Bool = false
+    var sandboxProfilePath: String?
+    var leaseDataRoot: String = WorkerSandboxConfig.defaultLeaseDataRoot
 
     static let usage = """
     Usage: SIDECAR_TOKEN=<secret> mac-runner sidecar [--port <0-65535>] [--mode dedicated|idle-only]
                                                      [--expected-team-id <team-id>]
+                                                     [--sandbox] [--sandbox-profile <path>] [--lease-root <path>]
 
     Environment:
       SIDECAR_TOKEN              (required) Shared bearer token — env var ONLY, never CLI flags
@@ -441,6 +619,22 @@ struct SidecarCommand: Equatable {
                     return .failure(.message("--expected-team-id requires a Team ID"))
                 }
                 cmd.expectedTeamID = args[i + 1]
+                i += 2
+            case "--sandbox":
+                cmd.sandbox = true
+                i += 1
+            case "--sandbox-profile":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--sandbox-profile requires a file path"))
+                }
+                cmd.sandbox = true
+                cmd.sandboxProfilePath = args[i + 1]
+                i += 2
+            case "--lease-root":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--lease-root requires a directory path"))
+                }
+                cmd.leaseDataRoot = args[i + 1]
                 i += 2
             default:
                 return .failure(.message("Unknown option '\(args[i])'"))
