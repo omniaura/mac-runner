@@ -1435,15 +1435,18 @@ enum CLIHandler {
                 try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
                 let sbURL = dirURL.appendingPathComponent("worker.sb")
                 let plistURL = dirURL.appendingPathComponent("\(bundle.daemonLabel).plist")
+                let pfURL = dirURL.appendingPathComponent("\(bundle.daemonLabel).pf.conf")
                 let scriptURL = dirURL.appendingPathComponent("install-\(bundle.serviceUser).sh")
                 try bundle.seatbeltProfile.write(to: sbURL, atomically: true, encoding: .utf8)
                 try bundle.launchDaemonPlist.write(to: plistURL, atomically: true, encoding: .utf8)
+                try bundle.pfEgressRules.write(to: pfURL, atomically: true, encoding: .utf8)
                 try bundle.setupScript.write(to: scriptURL, atomically: true, encoding: .utf8)
                 _ = Darwin.chmod(scriptURL.path, 0o755)
                 if !command.json {
                     print("Generated daemon bundle in \(outputDir):")
                     print("  Seatbelt profile:   \(sbURL.path)")
                     print("  LaunchDaemon plist: \(plistURL.path)")
+                    print("  pf egress anchor:   \(pfURL.path)")
                     print("  Setup script:       \(scriptURL.path)")
                 }
             }
@@ -1457,6 +1460,8 @@ enum CLIHandler {
                 print(bundle.seatbeltProfile)
                 print("# === LaunchDaemon Plist (\(bundle.launchDaemonPlistPath)) ===")
                 print(bundle.launchDaemonPlist)
+                print("# === Companion pf Egress Anchor (\(bundle.pfEgressAnchorPath)) ===")
+                print(bundle.pfEgressRules)
                 print("# === Service User Setup Script (run as root) ===")
                 print(bundle.setupScript)
             }

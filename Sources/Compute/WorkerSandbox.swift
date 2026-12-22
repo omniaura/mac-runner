@@ -93,8 +93,10 @@ struct WorkerDaemonBundle: Codable, Sendable, Equatable {
     var leaseDataRoot: String
     var seatbeltProfilePath: String
     var launchDaemonPlistPath: String
+    var pfEgressAnchorPath: String
     var seatbeltProfile: String
     var launchDaemonPlist: String
+    var pfEgressRules: String
     var setupScript: String
 }
 
@@ -173,7 +175,11 @@ enum WorkerSandbox {
     /// - Explicit denies on `/Users` (all user home dirs: `~/.aws`, `~/.ssh`, `~/.config`, Keychains, browsers),
     ///   `/Volumes`, `/Applications` writes, and `LaunchAgents`/`LaunchDaemons` writes
     /// - Outbound network sockets denied by default except `AF_UNIX` IPC (for `VZFileHandleNetworkDeviceAttachment`
-    ///   `socketpair`) and the configured Ditto Egress Relay + Ditto control-plane HTTPS endpoints.
+    ///   `socketpair`) and TCP sockets scoped to `localhost:<port>` (for loopback endpoints) or `*:<port>` (for
+    ///   remote endpoints, because macOS Seatbelt's SBPL compiler only accepts `localhost` or `*` in `(remote tcp ...)`).
+    ///   Destination IP/host pinning for non-loopback endpoints is enforced at the kernel packet filter layer by the
+    ///   companion UID-scoped `pf` anchor (`generateWorkerPFEgressRules`, installed by `generateDaemonBundle`), or by
+    ///   routing through a local loopback egress proxy (`127.0.0.1:<port>` / `localhost:<port>`).
     static func generateSeatbeltProfile(config: WorkerSandboxConfig = WorkerSandboxConfig()) throws -> String {
         try config.validate()
 
@@ -345,8 +351,10 @@ enum WorkerSandbox {
         lines.append(")")
         lines.append("")
 
-        lines.append(";; Network containment: deny all by default; allow ONLY AF_UNIX socketpair IPC,")
-        lines.append(";; configured Ditto Egress Relay, and Ditto control-plane HTTPS endpoint")
+        lines.append(";; Network containment: deny all by default; allow ONLY AF_UNIX socketpair IPC and TCP")
+        lines.append(";; outbound scoped to localhost:<port> (loopback) or *:<port> (remote, per Apple Seatbelt")
+        lines.append(";; SBPL syntax limits). Exact remote destination IP/host pinning is enforced by the companion")
+        lines.append(";; UID-scoped pf anchor (/etc/pf.anchors/<label>) installed by generateDaemonBundle.")
         lines.append("(deny network*)")
         lines.append("(allow network-outbound (local unix))")
         lines.append("(allow network-inbound (local unix))")
@@ -393,8 +401,11 @@ enum WorkerSandbox {
 
         // macOS Seatbelt `(remote tcp ...)` only accepts `localhost:<port>` or `*:<port>` —
         // arbitrary hostnames and IP literals fail compilation with exit 65
-        // ("host must be * or localhost in network address"). Exact endpoint/IP pinning is
-        // enforced in userspace by DittoEgressRelayClient / URLSession.
+        // ("host must be * or localhost in network address").
+        // Loopback endpoints are pinned in-kernel by Seatbelt to `localhost:<port>`.
+        // Non-loopback endpoints are port-scoped in Seatbelt (`*:<port>`) and destination-pinned
+        // at the kernel packet filter layer via `generateWorkerPFEgressRules(config:)` (`pf`
+        // `user <serviceUser>` anchor installed by `generateDaemonBundle`).
         let normalizedHost = host.lowercased()
         let sbplTarget: String
         if normalizedHost == "localhost" || normalizedHost == "127.0.0.1" || normalizedHost == "::1" {
@@ -403,6 +414,46 @@ enum WorkerSandbox {
             sbplTarget = "*:\(port)"
         }
         return ";; \(label) (\(endpoint))\n(allow network-outbound (remote tcp \"\(sbplTarget)\"))"
+    }
+
+    /// Generates companion UID-scoped macOS `pf` egress rules that enforce exact destination
+    /// host/IP + port pinning for `config.serviceUser` at the kernel packet-filter boundary
+    /// (complementing Seatbelt's `localhost`/`*` port-level SBPL restriction).
+    static func generateWorkerPFEgressRules(config: WorkerSandboxConfig = WorkerSandboxConfig()) throws -> String {
+        try config.validate()
+
+        func parseEndpoint(_ endpoint: String, label: String) throws -> (host: String, port: String) {
+            guard EgressTunnelConfig.isValidEndpoint(endpoint),
+                  let lastColon = endpoint.lastIndex(of: ":") else {
+                throw WorkerSandboxError.invalidEndpoint("Invalid endpoint '\(endpoint)' for \(label)")
+            }
+            var host = String(endpoint[..<lastColon])
+            if host.hasPrefix("[") && host.hasSuffix("]") {
+                host = String(host.dropFirst().dropLast())
+            }
+            let port = String(endpoint[endpoint.index(after: lastColon)...])
+            return (host, port)
+        }
+
+        let relay = try parseEndpoint(config.egressRelayEndpoint, label: "Ditto Egress Relay")
+        let control = try parseEndpoint(config.controlPlaneEndpoint, label: "Ditto Control Plane HTTPS")
+        let user = config.serviceUser
+
+        var rules: [String] = [
+            "# mac-runner Companion UID-Scoped pf Egress Pinning Anchor",
+            "# Enforces exact destination host/IP + port pinning for \(user) outside Seatbelt.",
+            "# Ditto Egress Relay (\(config.egressRelayEndpoint))",
+            "pass out quick proto tcp from any to \(relay.host) port \(relay.port) user \(user)",
+            "# Ditto Control Plane HTTPS (\(config.controlPlaneEndpoint))",
+            "pass out quick proto tcp from any to \(control.host) port \(control.port) user \(user)"
+        ]
+        if config.allowLoopbackIPC {
+            rules.append("# Optional loopback IPC")
+            rules.append("pass out quick proto tcp from any to { 127.0.0.1, ::1 } user \(user)")
+        }
+        rules.append("# Fail-closed drop for all other outbound TCP/UDP from \(user)")
+        rules.append("block drop out quick proto { tcp udp } user \(user)")
+        return rules.joined(separator: "\n") + "\n"
     }
 
     // MARK: - LaunchDaemon Plist & `_dittocompute` Provisioning Bundle
@@ -422,8 +473,10 @@ enum WorkerSandbox {
         }
 
         let profile = try generateSeatbeltProfile(config: config)
+        let pfRules = try generateWorkerPFEgressRules(config: config)
         let binaryPath = config.workerBinaryPath ?? WorkerSandboxConfig.defaultBinaryPath
         let launchDaemonPlistPath = "/Library/LaunchDaemons/\(daemonLabel).plist"
+        let pfEgressAnchorPath = "/etc/pf.anchors/\(daemonLabel)"
         let logDir = "/var/log/ditto-compute"
 
         let plist = """
@@ -497,6 +550,8 @@ enum WorkerSandbox {
         LEASE_ROOT='\(config.leaseDataRoot)'
         PROFILE_PATH='\(seatbeltProfilePath)'
         PLIST_PATH='\(launchDaemonPlistPath)'
+        PF_ANCHOR_PATH='\(pfEgressAnchorPath)'
+        PF_ANCHOR_NAME='\(daemonLabel)'
         LOG_DIR='\(logDir)'
 
         # 1. Create unprivileged system service user (UID 400-499, /usr/bin/false shell, no /Users home)
@@ -521,9 +576,20 @@ enum WorkerSandbox {
         /bin/chmod 0700 "${LEASE_ROOT}" "${LEASE_ROOT}/tmp"
         /bin/chmod 0750 "${LOG_DIR}"
 
-        # 3. Install read-only Seatbelt profile and LaunchDaemon plist owned by root:wheel
+        # 3. Install read-only Seatbelt profile, LaunchDaemon plist, and companion pf egress anchor
         /usr/sbin/chown root:wheel "${PROFILE_PATH}" "${PLIST_PATH}"
         /bin/chmod 0644 "${PROFILE_PATH}" "${PLIST_PATH}"
+        /bin/cat <<'DITTO_PF_EOF' > "${PF_ANCHOR_PATH}"
+        \(pfRules.trimmingCharacters(in: .newlines))
+        DITTO_PF_EOF
+        /usr/sbin/chown root:wheel "${PF_ANCHOR_PATH}"
+        /bin/chmod 0644 "${PF_ANCHOR_PATH}"
+        /sbin/pfctl -a "${PF_ANCHOR_NAME}" -f "${PF_ANCHOR_PATH}"
+        if ! /usr/bin/grep -qF "anchor \"${PF_ANCHOR_NAME}\"" /etc/pf.conf; then
+          /usr/bin/printf '\n# Ditto Compute worker UID-scoped egress pinning\nanchor "%s"\nload anchor "%s" from "%s"\n' "${PF_ANCHOR_NAME}" "${PF_ANCHOR_NAME}" "${PF_ANCHOR_PATH}" >> /etc/pf.conf
+        fi
+        /sbin/pfctl -f /etc/pf.conf
+        /sbin/pfctl -E 2>/dev/null || true
 
         # 4. Load daemon under launchd
         /bin/launchctl bootout system "${PLIST_PATH}" 2>/dev/null || true
@@ -537,8 +603,10 @@ enum WorkerSandbox {
             leaseDataRoot: config.leaseDataRoot,
             seatbeltProfilePath: seatbeltProfilePath,
             launchDaemonPlistPath: launchDaemonPlistPath,
+            pfEgressAnchorPath: pfEgressAnchorPath,
             seatbeltProfile: profile,
             launchDaemonPlist: plist,
+            pfEgressRules: pfRules,
             setupScript: setupScript
         )
     }
@@ -718,45 +786,62 @@ enum WorkerSandbox {
             }
         }
 
-        var status: Int32 = 0
-        var reaped = false
+        enum WaitState {
+            case running
+            case exited
+            case failed(Int32)
+        }
 
-        func pollChildExit() -> Bool {
+        var status: Int32 = 0
+        var waitState: WaitState = .running
+
+        func pollChildExit() -> WaitState {
             while true {
                 let w = Darwin.waitpid(childPID, &status, WNOHANG)
                 if w == childPID {
-                    reaped = true
-                    return true
+                    waitState = .exited
+                    return .exited
                 }
                 if w < 0 {
-                    if errno == EINTR { continue }
-                    reaped = true
-                    return true
+                    let err = errno
+                    if err == EINTR { continue }
+                    waitState = .failed(err)
+                    return .failed(err)
                 }
-                return false
+                return .running
             }
         }
 
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while !pollChildExit() && Date() < deadline {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
+        while case .running = pollChildExit(), ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.02)
         }
 
-        if !reaped {
+        if case .failed(let waitErrno) = waitState {
+            readerState.requestCancel()
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            return (-1, "sandbox-exec waitpid failed: errno \(waitErrno)")
+        }
+
+        if case .running = waitState {
             // Child PID/PGID is exclusively owned and unreaped, so signaling cannot hit a reused PID.
             _ = Darwin.kill(-childPID, SIGTERM)
             _ = Darwin.kill(childPID, SIGTERM)
-            let killDeadline = Date().addingTimeInterval(1.0)
-            while !pollChildExit() && Date() < killDeadline {
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 1.0
+            while case .running = pollChildExit(), ProcessInfo.processInfo.systemUptime < killDeadline {
                 Thread.sleep(forTimeInterval: 0.01)
             }
-            if !reaped {
+            if case .running = waitState {
                 _ = Darwin.kill(-childPID, SIGKILL)
                 _ = Darwin.kill(childPID, SIGKILL)
-                while !reaped {
+                while case .running = waitState {
                     let w = Darwin.waitpid(childPID, &status, 0)
-                    if w == childPID || (w < 0 && errno != EINTR) {
-                        reaped = true
+                    if w == childPID {
+                        waitState = .exited
+                    } else if w < 0 {
+                        let err = errno
+                        if err == EINTR { continue }
+                        waitState = .failed(err)
                     }
                 }
             }
@@ -767,6 +852,9 @@ enum WorkerSandbox {
 
         let waitResult = readGroup.wait(timeout: .now() + eofWaitSeconds)
         if waitResult == .timedOut {
+            // Direct child exited, but a descendant in its process group still holds stdout/stderr open.
+            // Terminate the spawned process group before cancelling the pipe reader.
+            _ = Darwin.kill(-childPID, SIGKILL)
             readerState.requestCancel()
             _ = readGroup.wait(timeout: .now() + 0.5)
             let partial = String(data: readerState.snapshot().data, encoding: .utf8)?

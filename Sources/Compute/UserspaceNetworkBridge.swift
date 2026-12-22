@@ -679,9 +679,11 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
     private let writeLock = NSLock()
     private let readLock = NSLock()
     private var connection: RelayConnection?
+    private let frameAssemblyTimeoutSeconds: TimeInterval
 
-    init(endpoint: String) {
+    init(endpoint: String, frameAssemblyTimeoutSeconds: TimeInterval = 10.0) {
         self.endpoint = endpoint
+        self.frameAssemblyTimeoutSeconds = max(0.25, frameAssemblyTimeoutSeconds)
     }
 
     var isConnected: Bool {
@@ -868,7 +870,15 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         defer { current.releaseFD() }
 
         var lenBuf = [UInt8](repeating: 0, count: 4)
-        switch readExact(fd: activeFD, connection: current, into: &lenBuf, count: 4, allowIdleTimeout: true) {
+        var frameDeadline: TimeInterval?
+        switch readExact(
+            fd: activeFD,
+            connection: current,
+            into: &lenBuf,
+            count: 4,
+            allowIdleTimeout: true,
+            deadline: &frameDeadline
+        ) {
         case .success:
             break
         case .idleTimeout:
@@ -884,7 +894,14 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             return nil
         }
         var frameBuf = [UInt8](repeating: 0, count: frameLen)
-        switch readExact(fd: activeFD, connection: current, into: &frameBuf, count: frameLen, allowIdleTimeout: false) {
+        switch readExact(
+            fd: activeFD,
+            connection: current,
+            into: &frameBuf,
+            count: frameLen,
+            allowIdleTimeout: false,
+            deadline: &frameDeadline
+        ) {
         case .success:
             return Data(frameBuf)
         case .idleTimeout, .failed:
@@ -919,13 +936,18 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         into buffer: inout [UInt8],
         count: Int,
         allowIdleTimeout: Bool,
-        maxAssemblySeconds: TimeInterval = 10.0
+        deadline: inout TimeInterval?
     ) -> ReadOutcome {
         var total = 0
-        var partialDeadline: Date?
+        if !allowIdleTimeout && deadline == nil {
+            deadline = ProcessInfo.processInfo.systemUptime + frameAssemblyTimeoutSeconds
+        }
         return buffer.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return .failed }
             while total < count {
+                if let dl = deadline, ProcessInfo.processInfo.systemUptime >= dl {
+                    return .failed
+                }
                 let n = Darwin.read(fd, base.advanced(by: total), count - total)
                 if n < 0 {
                     let err = errno
@@ -937,10 +959,10 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
                         if !connection.isOpen {
                             return .failed
                         }
-                        let now = Date()
-                        if partialDeadline == nil {
-                            partialDeadline = now.addingTimeInterval(maxAssemblySeconds)
-                        } else if let deadline = partialDeadline, now >= deadline {
+                        if deadline == nil {
+                            deadline = ProcessInfo.processInfo.systemUptime + frameAssemblyTimeoutSeconds
+                        }
+                        if let dl = deadline, ProcessInfo.processInfo.systemUptime >= dl {
                             return .failed
                         }
                         continue
@@ -949,7 +971,12 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
                 }
                 if n == 0 { return .failed }
                 total += n
-                partialDeadline = nil
+                if deadline == nil {
+                    deadline = ProcessInfo.processInfo.systemUptime + frameAssemblyTimeoutSeconds
+                }
+                if total < count, let dl = deadline, ProcessInfo.processInfo.systemUptime >= dl {
+                    return .failed
+                }
             }
             return .success
         }

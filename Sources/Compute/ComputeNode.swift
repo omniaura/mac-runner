@@ -364,6 +364,7 @@ actor LeaseManager {
     private var requireEgressTunnelForTier2: Bool
     private var allowUnverifiedLocalDev: Bool
     private var guardrails: HostGuardrailPolicy
+    private var receiptSignerOverride: (@Sendable (ComputeLease, Date) throws -> LeaseReceipt)?
 
     init(
         vmManager: MacOSVMManager,
@@ -416,6 +417,10 @@ actor LeaseManager {
 
     func setManuallyPaused(_ paused: Bool) {
         lastProtectionSnapshot.isManuallyPaused = paused
+    }
+
+    func setReceiptSignerOverride(_ override: (@Sendable (ComputeLease, Date) throws -> LeaseReceipt)?) {
+        receiptSignerOverride = override
     }
 
     /// Reconciles `vmManager` active slot occupancy with `LeaseManager`'s synchronous
@@ -800,13 +805,24 @@ actor LeaseManager {
         var receipts: [LeaseReceipt] = []
 
         // Always enforce per-VM APFS disk quota caps on active leases, even when other host signals are nominal.
-        let quotaReceipts = try await enforceActiveDiskQuotas(
-            maxDiskBytesOverride: snapshot.guardrails.maxDiskBytesPerVM,
-            at: snapshot.now
-        )
-        receipts.append(contentsOf: quotaReceipts)
+        // Defer any receipt-signing error until remaining host protections have also been enforced.
+        var deferredQuotaError: Error?
+        do {
+            let quotaReceipts = try await enforceActiveDiskQuotas(
+                maxDiskBytesOverride: snapshot.guardrails.maxDiskBytesPerVM,
+                at: snapshot.now
+            )
+            receipts.append(contentsOf: quotaReceipts)
+        } catch {
+            deferredQuotaError = error
+        }
 
-        guard !reasons.isEmpty else { return receipts }
+        if reasons.isEmpty {
+            if let deferredQuotaError {
+                throw deferredQuotaError
+            }
+            return receipts
+        }
 
         if reasons.contains(.diskPressure), let diskCleanupHandler {
             await diskCleanupHandler()
@@ -845,6 +861,9 @@ actor LeaseManager {
             }
         }
 
+        if let deferredQuotaError {
+            throw deferredQuotaError
+        }
         return receipts
     }
 
@@ -858,6 +877,7 @@ actor LeaseManager {
         let capOverride = maxDiskBytesOverride ?? guardrails.maxDiskBytesPerVM
         let liveLeases = leases.values.filter { $0.status == .active || $0.status == .draining }
         var evictedReceipts: [LeaseReceipt] = []
+        var firstSigningError: Error?
 
         for lease in liveLeases {
             guard let vmID = lease.vmID,
@@ -887,13 +907,21 @@ actor LeaseManager {
                         }
                         failedLease.terminationReason = "\(quotaReason);teardown-failed=\(error.localizedDescription)"
                         leases[lease.leaseID] = failedLease
-                        if let receipt = try? signReceipt(for: failedLease, issuedAt: timestamp) {
+                        do {
+                            let receipt = try signReceipt(for: failedLease, issuedAt: timestamp)
                             evictedReceipts.append(receipt)
+                        } catch let signingError {
+                            if firstSigningError == nil {
+                                firstSigningError = signingError
+                            }
                         }
                     }
                     continue
                 }
             }
+        }
+        if let firstSigningError {
+            throw firstSigningError
         }
         return evictedReceipts
     }
@@ -944,6 +972,9 @@ actor LeaseManager {
     // MARK: - Signed Receipts & Status Contract
 
     func signReceipt(for lease: ComputeLease, issuedAt: Date = Date()) throws -> LeaseReceipt {
+        if let receiptSignerOverride {
+            return try receiptSignerOverride(lease, issuedAt)
+        }
         let nodeId = try attestationService.nodeID()
         let backing = try attestationService.keyBacking
         let pubBase64 = try attestationService.publicKeyBase64()

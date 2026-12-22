@@ -1060,6 +1060,58 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         XCTAssertEqual(receiptByLease[leaseA.leaseID]?.payload.status, .draining)
         XCTAssertTrue(receiptByLease[leaseA.leaseID]?.payload.terminationReason?.contains("disk-quota-exceeded") == true)
         XCTAssertTrue(receiptByLease[leaseA.leaseID]?.payload.terminationReason?.contains("teardown-failed") == true)
+
+        // 6. If BOTH VM teardown AND receipt signing fail for one over-quota lease, enforcement MUST
+        // still evict subsequent over-quota leases AND propagate the receipt-signing error.
+        let (leaseC, _) = try await leaseManager.requestLease(
+            ComputeLeaseRequest(
+                tenantID: "t-c",
+                vmProfile: VMProfile(name: "quota-c", baseImagePath: baseImageURL.path, quota: quota, securityPolicy: .strictMultiTenant)
+            )
+        )
+        XCTAssertEqual(leaseC.status, .active)
+        let vmC = await vmManager.vm(id: leaseC.vmID!)!
+        try Data(repeating: 0xDD, count: 128 * 1024).write(to: URL(fileURLWithPath: vmC.workspaceDirectory).appendingPathComponent("bloat.bin"))
+
+        struct SimulatedSigningError: Error {}
+        let failingLeaseID = leaseA.leaseID
+        await leaseManager.setReceiptSignerOverride { lease, issuedAt in
+            if lease.leaseID == failingLeaseID {
+                throw SimulatedSigningError()
+            }
+            return LeaseReceipt(
+                payload: LeaseReceiptPayload(
+                    schemaVersion: LeaseReceiptPayload.currentSchemaVersion,
+                    nodeId: "node-test",
+                    leaseId: lease.leaseID,
+                    tenantId: lease.tenantID,
+                    workloadType: lease.workloadType,
+                    vmId: lease.vmID,
+                    status: lease.status,
+                    admittedAt: lease.admittedAt,
+                    expiresAt: lease.expiresAt,
+                    completedAt: lease.completedAt,
+                    terminationReason: lease.terminationReason,
+                    rejectionReasons: lease.rejectionReasons,
+                    keyBacking: .softwareFallback,
+                    securityTier: .tier1Standard,
+                    devOverride: false,
+                    issuedAt: issuedAt
+                ),
+                publicKeyBase64: "test-pub",
+                signatureAlgorithm: AttestationReport.defaultSignatureAlgorithm,
+                signatureBase64: "test-sig"
+            )
+        }
+        do {
+            _ = try await leaseManager.enforceActiveDiskQuotas(maxDiskBytesOverride: 32 * 1024)
+            XCTFail("Expected enforceActiveDiskQuotas to propagate receipt-signing error for failed teardown")
+        } catch is SimulatedSigningError {
+            // Expected — and verify leaseC was STILL evicted cleanly!
+            let updatedC = await leaseManager.lease(id: leaseC.leaseID)
+            XCTAssertEqual(updatedC?.status, .terminated, "Receipt signing error on leaseA must not skip leaseC eviction")
+        }
+        await leaseManager.setReceiptSignerOverride(nil)
     }
 
     func testRound2ReviewFixesFragmentedRelayFramesFailedGuestWriteAndSandboxDescendantEOF() throws {
@@ -1185,16 +1237,30 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
                 )
             )
 
+            let pidFile = scopedLeaseRoot.appendingPathComponent("descendant.pid")
             let incomplete = try WorkerSandbox.runSandboxed(
                 profileContent: profile,
                 executablePath: "/bin/sh",
-                arguments: ["-c", "echo partial-ok; (sleep 1.2) &"],
+                arguments: ["-c", "echo partial-ok; (sleep 30) & echo $! > \"\(pidFile.path)\""],
                 timeoutSeconds: 5.0,
                 eofWaitSeconds: 0.35
             )
             XCTAssertEqual(incomplete.exitCode, -1, "Descendant holding pipe open must report incomplete output")
             XCTAssertTrue(incomplete.output.contains("incomplete"), "Got: \(incomplete.output)")
             XCTAssertTrue(incomplete.output.contains("partial-ok"), "Got: \(incomplete.output)")
+            if let pidText = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let descendantPID = pid_t(pidText) {
+                // Give the kernel a brief window to finish SIGKILL teardown of the process group
+                var alive = true
+                for _ in 0..<20 {
+                    if Darwin.kill(descendantPID, 0) != 0 && errno == ESRCH {
+                        alive = false
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                XCTAssertFalse(alive, "Descendant PID \(descendantPID) must be killed when pipe EOF times out")
+            }
 
             let timedOut = try WorkerSandbox.runSandboxed(
                 profileContent: profile,
@@ -1206,6 +1272,65 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
             XCTAssertEqual(timedOut.exitCode, -1)
             XCTAssertTrue(timedOut.output.contains("timed out"), "Got: \(timedOut.output)")
         }
+
+        // 4. Slow-trickle relay peer sending 1 byte every 80ms (<250ms SO_RCVTIMEO) must still hit
+        // the monotonic total frame assembly deadline and disconnect instead of holding readLock forever.
+        let trickleListenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(trickleListenFD, 0)
+        defer { Darwin.close(trickleListenFD) }
+        var trickleReuse: Int32 = 1
+        _ = Darwin.setsockopt(trickleListenFD, SOL_SOCKET, SO_REUSEADDR, &trickleReuse, socklen_t(MemoryLayout<Int32>.size))
+        var trickleAddr = sockaddr_in()
+        trickleAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        trickleAddr.sin_family = sa_family_t(AF_INET)
+        trickleAddr.sin_port = 0
+        trickleAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let tBind = withUnsafePointer(to: &trickleAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(trickleListenFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(tBind, 0)
+        XCTAssertEqual(Darwin.listen(trickleListenFD, 1), 0)
+        var tBound = sockaddr_in()
+        var tLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &tBound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(trickleListenFD, sa, &tLen)
+            }
+        }
+        let tricklePort = UInt16(bigEndian: tBound.sin_port)
+
+        let trickleGroup = DispatchGroup()
+        trickleGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { trickleGroup.leave() }
+            let fd = Darwin.accept(trickleListenFD, nil, nil)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            // Claim a 64-byte frame, then trickle 1 byte every 80ms (faster than 250ms SO_RCVTIMEO)
+            var header: [UInt8] = [0, 0, 0, 64]
+            _ = Darwin.write(fd, &header, 4)
+            var byte: UInt8 = 0xAA
+            for _ in 0..<25 {
+                Thread.sleep(forTimeInterval: 0.08)
+                if Darwin.write(fd, &byte, 1) <= 0 { break }
+            }
+        }
+
+        let trickleClient = DittoEgressRelayClient(endpoint: "127.0.0.1:\(tricklePort)", frameAssemblyTimeoutSeconds: 0.5)
+        try trickleClient.connect(timeoutSeconds: 2)
+        defer { trickleClient.disconnect() }
+
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let trickledFrame = trickleClient.receiveFrame()
+        let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
+        XCTAssertNil(trickledFrame, "Slow-trickle incomplete frame must fail once monotonic assembly deadline expires")
+        XCTAssertFalse(trickleClient.isConnected, "Client must disconnect after exceeding monotonic frame assembly deadline")
+        XCTAssertLessThan(elapsed, 2.0, "Trickle peer must not stall receiveFrame beyond assembly deadline")
+        _ = trickleGroup.wait(timeout: .now() + 2.5)
     }
 
     func testSeatbeltProfileCompilesWithIPLiteralAndLoopbackEndpoints() throws {
@@ -1222,12 +1347,28 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         )
 
         // Exact endpoints preserved in comments while SBPL uses only Seatbelt-legal `*` / `localhost`
+        // (macOS sandbox-exec rejects IP literals and arbitrary hostnames with exit 65).
         XCTAssertTrue(profile.contains(";; Ditto Egress Relay (3.93.179.37:8443)"))
         XCTAssertTrue(profile.contains("(allow network-outbound (remote tcp \"*:8443\"))"))
         XCTAssertTrue(profile.contains(";; Ditto Control Plane HTTPS (127.0.0.1:8080)"))
         XCTAssertTrue(profile.contains("(allow network-outbound (remote tcp \"localhost:8080\"))"))
         XCTAssertFalse(profile.contains("(remote tcp \"3.93.179.37:8443\")"))
         XCTAssertFalse(profile.contains("(remote tcp \"127.0.0.1:8080\")"))
+
+        // Companion UID-scoped pf egress anchor enforces exact destination host/IP + port pinning
+        let bundle = try WorkerSandbox.generateDaemonBundle(
+            config: WorkerSandboxConfig(
+                leaseDataRoot: scopedLeaseRoot.path,
+                serviceUser: "_dittocompute",
+                egressRelayEndpoint: "3.93.179.37:8443",
+                controlPlaneEndpoint: "127.0.0.1:8080",
+                workerBinaryPath: "/usr/bin/true"
+            )
+        )
+        XCTAssertTrue(bundle.pfEgressRules.contains("pass out quick proto tcp from any to 3.93.179.37 port 8443 user _dittocompute"))
+        XCTAssertTrue(bundle.pfEgressRules.contains("pass out quick proto tcp from any to 127.0.0.1 port 8080 user _dittocompute"))
+        XCTAssertTrue(bundle.pfEgressRules.contains("block drop out quick proto { tcp udp } user _dittocompute"))
+        XCTAssertTrue(bundle.setupScript.contains("/sbin/pfctl -a \"${PF_ANCHOR_NAME}\" -f \"${PF_ANCHOR_PATH}\""))
 
         // IPv6 loopback literal also normalizes to Seatbelt `localhost:<port>`
         let ipv6Profile = try WorkerSandbox.generateSeatbeltProfile(
