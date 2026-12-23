@@ -1619,6 +1619,37 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         throw WorkerDaemonError.driverError("Executable '\(raw)' not found in standard system PATH")
     }
 
+    /// Resolves read-only Xcode application bundles (e.g., `/Applications/Xcode.app` or
+    /// `/Applications/Xcode_16.2.app` pointed to by `/var/db/xcode_select_link`) strictly
+    /// under `/Applications/Xcode*.app` so `swift build` / `xcodebuild` work on both
+    /// standard Macs and multi-Xcode CI runners without weakening `/Users` or `/Volumes` denies.
+    private static func resolvedReadOnlyXcodeAppPaths() -> [String] {
+        var paths: [String] = ["/Applications/Xcode.app"]
+        var candidates: [String] = []
+        if let linkTarget = try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link") {
+            candidates.append(linkTarget)
+        }
+        if let envDevDir = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !envDevDir.isEmpty {
+            candidates.append(envDevDir)
+        }
+        for raw in candidates {
+            let canon = posixCanonicalPath(raw)
+            // Extract `/Applications/Xcode*.app` prefix only (never allow arbitrary /Applications/* or /Users/*).
+            guard canon.hasPrefix("/Applications/Xcode") else { continue }
+            guard let appRange = canon.range(of: ".app") else { continue }
+            let appBundle = String(canon[..<appRange.upperBound])
+            let bundleName = (appBundle as NSString).lastPathComponent
+            guard appBundle.hasPrefix("/Applications/"),
+                  bundleName.range(of: #"^Xcode[A-Za-z0-9._-]*\.app$"#, options: .regularExpression) != nil else {
+                continue
+            }
+            if !paths.contains(appBundle) {
+                paths.append(appBundle)
+            }
+        }
+        return paths
+    }
+
     /// Generates a zero-network, single-lease Seatbelt `.sb` profile for `exec` jobs:
     /// - `(deny default)` + `(deny network*)`
     /// - Read/write strictly inside this single lease directory (`leaseDir`) and `/dev/null`
@@ -1628,6 +1659,8 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         let canonLease = posixCanonicalPath(leaseDir)
         let rawLease = URL(fileURLWithPath: leaseDir).standardizedFileURL.path
         let canonExec = posixCanonicalPath(executablePath)
+        let xcodeAppPaths = resolvedReadOnlyXcodeAppPaths()
+        let xcodeSubpathRules = xcodeAppPaths.map { "    (subpath \"\($0)\")" }.joined(separator: "\n")
 
         var ancestors: [String] = []
         var cursor = URL(fileURLWithPath: canonLease).deletingLastPathComponent().path
@@ -1642,7 +1675,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         }
 
         let staticMetadata = [
-            "/", "/private", "/private/var", "/var", "/private/tmp", "/tmp",
+            "/", "/private", "/private/var", "/var", "/var/db", "/private/tmp", "/tmp",
             "/System", "/System/Cryptexes", "/System/Volumes", "/System/Volumes/Preboot",
             "/System/Volumes/Preboot/Cryptexes", "/usr", "/Library",
             "/Applications", "/private/etc", "/private/var/db", "/private/var/select"
@@ -1672,7 +1705,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             "    (subpath \"/usr/bin\")",
             "    (subpath \"/usr/libexec\")",
             "    (subpath \"/System/Library\")",
-            "    (subpath \"/Applications/Xcode.app\")",
+            xcodeSubpathRules,
             "    (subpath \"/Library/Developer\")",
             "    (literal \"\(canonExec)\")",
             "    (subpath \"\(canonLease)\")",
@@ -1699,7 +1732,9 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             (subpath "/usr/libexec")
             (subpath "/Library/Apple")
             (subpath "/Library/Developer")
-            (subpath "/Applications/Xcode.app")
+        \(xcodeSubpathRules)
+            (literal "/var/db/xcode_select_link")
+            (literal "/private/var/db/xcode_select_link")
             (subpath "/private/var/db/timezone")
             (subpath "/private/var/select")
             (literal "/dev/null")
@@ -1722,7 +1757,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             (subpath "/usr/lib")
             (subpath "/Library/Apple")
             (subpath "/Library/Developer")
-            (subpath "/Applications/Xcode.app")
+        \(xcodeSubpathRules)
             (subpath "/bin")
             (subpath "/usr/bin")
             (subpath "/usr/libexec")
@@ -1831,6 +1866,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
                 leaseToVMID[leaseId] = created.id
                 let plan = VMDeviceLockdownPlan.plan(for: profile)
+                await desktopController?.recordVMDevicesAttached(leaseId: leaseId, plan: plan)
                 return .completed(.object([
                     "leaseId": .string(leaseId),
                     "started": .bool(true),
@@ -1849,6 +1885,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 if let vmID = leaseToVMID.removeValue(forKey: leaseId) {
                     try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
                 }
+                await desktopController?.recordVMDevicesDetached(leaseId: leaseId)
                 return .completed(.object(["ok": .bool(true)]))
             } catch {
                 return .failed(error.localizedDescription)
@@ -1877,6 +1914,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         for vmID in vmIDs {
             try? await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
         }
+        await desktopController?.clearAllAttachedVMDevices()
     }
 }
 
@@ -2096,7 +2134,21 @@ actor WorkerDaemon {
             throw error
         }
 
-        // 4b. If explicit opt-in `owner_only` Interactive Desktop is enabled, start the
+        // 4b. Fail-closed check against backend-assigned access policy BEFORE starting
+        // interactive desktop or entering the job poll loop. If the control plane downgraded
+        // an owner_only worker to public_pool (or any non-owner_only policy), refuse to proceed.
+        let effectiveAccessPolicy = enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue
+        let effectiveEgressPolicy = enrollResp.node.egressPolicy ?? config.egressPolicy.rawValue
+
+        if (config.enableDesktop || desktopController != nil) &&
+            effectiveAccessPolicy != WorkerAccessPolicy.ownerOnly.rawValue {
+            await teardownTransport()
+            throw OwnerDesktopError.forbiddenInPublicPool(
+                "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)'; refusing to enable interactive desktop"
+            )
+        }
+
+        // 4c. If explicit opt-in `owner_only` Interactive Desktop is enabled, start the
         // authenticated loopback-only (127.0.0.1) desktop tunnel after relay authentication.
         var desktopTunnelPort: UInt16?
         if config.enableDesktop, let desktopController {
@@ -2111,8 +2163,6 @@ actor WorkerDaemon {
             }
         }
 
-        let effectiveAccessPolicy = enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue
-        let effectiveEgressPolicy = enrollResp.node.egressPolicy ?? config.egressPolicy.rawValue
         let ready = WorkerReadyStatus(
             nodeId: enrolledNodeId,
             accessPolicy: effectiveAccessPolicy,
@@ -2120,7 +2170,7 @@ actor WorkerDaemon {
             relayConnected: bridge?.isRelayConfiguredAndConnected == true,
             relayEgressIp: relayEgressIp,
             sandboxed: WorkerSandbox.isCurrentProcessSandboxed(),
-            desktopEnabled: config.enableDesktop && config.accessPolicy == .ownerOnly,
+            desktopEnabled: config.enableDesktop && effectiveAccessPolicy == WorkerAccessPolicy.ownerOnly.rawValue,
             desktopTunnelPort: desktopTunnelPort,
             pid: getpid()
         )

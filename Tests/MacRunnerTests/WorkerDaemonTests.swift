@@ -960,6 +960,73 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertEqual(backendServer.drainRequests.count, 1)
     }
 
+    func testWorkerDaemonRejectsBackendAccessPolicyDowngradeToPublicPoolBeforeStartingDesktop() async throws {
+        let apiToken = "ditto_downgrade_guard_token_123"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.downgrade.sig"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-downgrade-1",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.22.33.44",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-downgrade-1",
+            relayEndpoint: relayServer.tlsURL,
+            relaySessionToken: relayJWT,
+            queuedJobs: [
+                makeJob(
+                    id: "job-should-never-run",
+                    leaseId: "lease-downgrade-1",
+                    nodeId: "node-downgrade-1",
+                    kind: "desktop_status",
+                    payload: .object([:])
+                )
+            ],
+            enrollAccessPolicyOverride: "public_pool"
+        )
+        defer { backendServer.stop() }
+
+        let leaseRoot = tempDir.appendingPathComponent("downgrade-leases", isDirectory: true)
+        let readyFile = tempDir.appendingPathComponent("downgrade-ready.json")
+        let config = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            accessPolicy: .ownerOnly,
+            egressPolicy: .dittoRelay,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            pollIntervalMs: 30,
+            heartbeatIntervalSec: 30,
+            maxSlots: 2,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true,
+            readyFilePath: readyFile.path,
+            relayTLSCACertPath: relayServer.caCertPath,
+            enableDesktop: true,
+            desktopTunnelPort: 0
+        )
+
+        let daemon = try WorkerDaemon(config: config, logger: { _ in })
+        do {
+            _ = try await daemon.run()
+            XCTFail("Expected WorkerDaemon.run() to fail closed when backend downgrades accessPolicy to public_pool")
+        } catch let error as OwnerDesktopError {
+            guard case .forbiddenInPublicPool = error else {
+                return XCTFail("Expected OwnerDesktopError.forbiddenInPublicPool, got \(error)")
+            }
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: readyFile.path), "Ready file must not be written after fail-closed downgrade rejection")
+        XCTAssertEqual(backendServer.pollRequests, 0, "Worker must never enter job polling after backend downgrades policy to public_pool")
+        XCTAssertEqual(backendServer.completedJobs.count, 0)
+    }
+
     // MARK: - 5. HTTP 429 / 5xx Retry & Poll Backoff + Live SIGTERM Subprocess Drain
 
     func testCompleteJobRetriesOnHTTP429AndTransient5xx() async throws {
@@ -2694,6 +2761,7 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
     private var _egressSessionScriptedStatuses: [Int]
     private var _heartbeatScriptedStatuses: [Int]
     private let egressSessionTTLSeconds: Int
+    private let enrollAccessPolicyOverride: String?
     private var _challengeRequests = 0
     private var _enrollRequests: [MacComputeEnrollRequest] = []
     private var _heartbeatAttempts = 0
@@ -2728,7 +2796,8 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         completeScriptedStatuses: [Int] = [],
         egressSessionScriptedStatuses: [Int] = [],
         heartbeatScriptedStatuses: [Int] = [],
-        egressSessionTTLSeconds: Int = 900
+        egressSessionTTLSeconds: Int = 900,
+        enrollAccessPolicyOverride: String? = nil
     ) throws {
         self.expectedToken = expectedToken
         self.assignedNodeId = assignedNodeId
@@ -2740,6 +2809,7 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         self._egressSessionScriptedStatuses = egressSessionScriptedStatuses
         self._heartbeatScriptedStatuses = heartbeatScriptedStatuses
         self.egressSessionTTLSeconds = egressSessionTTLSeconds
+        self.enrollAccessPolicyOverride = enrollAccessPolicyOverride
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
@@ -2843,7 +2913,7 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
                     node: MacComputeNodeView(
                         id: assignedNodeId,
                         status: "registered",
-                        accessPolicy: enrollReq.accessPolicy,
+                        accessPolicy: enrollAccessPolicyOverride ?? enrollReq.accessPolicy,
                         egressPolicy: enrollReq.egressPolicy,
                         tier2Eligible: true
                     )

@@ -149,10 +149,15 @@ class LoopbackTLSRelay:
         self.port = self.sock.getsockname()[1]
         self.sock.listen(8)
         self.running = True
+        self._lock = threading.Lock()
         self.auth_ok_count = 0
         self.ping_count = 0
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
+
+    def stats(self):
+        with self._lock:
+            return self.auth_ok_count, self.ping_count
 
     def _recv_exact(self, conn, n):
         buf = bytearray()
@@ -191,7 +196,8 @@ class LoopbackTLSRelay:
                 mtype = msg.get("type")
                 if mtype == "auth":
                     if msg.get("sessionToken") == RELAY_JWT:
-                        self.auth_ok_count += 1
+                        with self._lock:
+                            self.auth_ok_count += 1
                         resp = {
                             "type": "auth_ok",
                             "nodeId": NODE_ID,
@@ -203,7 +209,8 @@ class LoopbackTLSRelay:
                         self._write_frame(conn, json.dumps({"type": "auth_error", "error": "invalid token"}).encode("utf-8"))
                         break
                 elif mtype == "ping":
-                    self.ping_count += 1
+                    with self._lock:
+                        self.ping_count += 1
                     resp = {
                         "type": "pong",
                         "nodeId": NODE_ID,
@@ -553,9 +560,10 @@ try:
         tunnel_status = json.loads(resp.read().decode("utf-8"))
     assert tunnel_status["enabled"] is True
     assert tunnel_status["bindHost"] == "127.0.0.1"
-    assert tunnel_status["vmDisplayAttached"] is True
-    assert tunnel_status["vmKeyboardAttached"] is True
-    assert tunnel_status["vmPointerAttached"] is True
+    assert tunnel_status["vmInteractiveDesktopConfigured"] is True
+    assert tunnel_status["vmDisplayAttached"] is False
+    assert tunnel_status["vmKeyboardAttached"] is False
+    assert tunnel_status["vmPointerAttached"] is False
 
     # 5b. Worker jobs: desktop_status, desktop_screenshot, open_app (native macOS app + browser), desktop_input
     r_dstatus = run_job("j-desk-status", "desktop_status", {})
@@ -587,7 +595,7 @@ try:
     assert r_input["ok"] is True
 
     print(f"  Loopback tunnel auth:    127.0.0.1:{desktop_port} (unauth=401, Bearer=200 OK)")
-    print(f"  VM HID/GPU plan:         display={r_dstatus['vmDisplayAttached']}, keyboard={r_dstatus['vmKeyboardAttached']}, pointer={r_dstatus['vmPointerAttached']}")
+    print(f"  VM desktop configured:   configured={r_dstatus['vmInteractiveDesktopConfigured']} (live VM attached: display={r_dstatus['vmDisplayAttached']}, keyboard={r_dstatus['vmKeyboardAttached']}, pointer={r_dstatus['vmPointerAttached']})")
     print(f"  Live screenshot:         {r_shot['width']}x{r_shot['height']} {r_shot['format'].upper()} ({r_shot['bytesCount']} bytes, sha256={r_shot['sha256'][:16]}...)")
     print(f"  Native macOS app:        {r_app_native['detail']} (launched={r_app_native['launched']})")
     print(f"  Browser launch:          {r_app_browser['detail']} (launched={r_app_browser['launched']})")
@@ -605,7 +613,8 @@ try:
     worker.send_signal(signal.SIGTERM)
     worker.wait(timeout=15)
     assert len(state.drains) >= 1, "Expected worker to call /drain on SIGTERM"
-    print(f"  Worker exited cleanly (code={worker.returncode}), drain calls={len(state.drains)}, relay auths={relay.auth_ok_count}, relay pings={relay.ping_count}")
+    auth_count, ping_count = relay.stats()
+    print(f"  Worker exited cleanly (code={worker.returncode}), drain calls={len(state.drains)}, relay auths={auth_count}, relay pings={ping_count}")
     print("")
     print("================================================================================")
     print("  ALL 3 CAPABILITIES PROVEN END-TO-END IN STRICT owner_only MODE!")

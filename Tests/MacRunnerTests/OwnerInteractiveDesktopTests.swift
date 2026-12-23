@@ -341,6 +341,13 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
             desktopController: controller
         )
 
+        // Before any VM starts: configured=true, but live VM device attachments MUST be false
+        let preStartStatus = await controller.status()
+        XCTAssertTrue(preStartStatus.vmInteractiveDesktopConfigured)
+        XCTAssertFalse(preStartStatus.vmDisplayAttached)
+        XCTAssertFalse(preStartStatus.vmKeyboardAttached)
+        XCTAssertFalse(preStartStatus.vmPointerAttached)
+
         let startOutcome = await executor.execute(job: MacComputeJobView(
             id: "j-vz-start",
             leaseId: "lease-vz-desktop-1",
@@ -357,6 +364,13 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
             XCTFail("Expected start_vm result object")
         }
 
+        // After VM start: live VM device attachments MUST now report true
+        let runningStatus = await controller.status()
+        XCTAssertTrue(runningStatus.vmInteractiveDesktopConfigured)
+        XCTAssertTrue(runningStatus.vmDisplayAttached)
+        XCTAssertTrue(runningStatus.vmKeyboardAttached)
+        XCTAssertTrue(runningStatus.vmPointerAttached)
+
         // Verify stored VMInstance carries .ownerInteractiveDesktop
         let vms = await vmManager.listVMs()
         XCTAssertEqual(vms.count, 1)
@@ -371,6 +385,13 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
             payload: .object(["leaseId": .string("lease-vz-desktop-1")])
         ))
         XCTAssertEqual(stopOutcome.status, "completed")
+
+        // After VM deletion: live VM device attachments MUST return to false
+        let postStopStatus = await controller.status()
+        XCTAssertTrue(postStopStatus.vmInteractiveDesktopConfigured)
+        XCTAssertFalse(postStopStatus.vmDisplayAttached)
+        XCTAssertFalse(postStopStatus.vmKeyboardAttached)
+        XCTAssertFalse(postStopStatus.vmPointerAttached)
     }
 
     // MARK: - 3. Authenticated Loopback-Only Tunnel + Desktop Worker Jobs
@@ -415,9 +436,10 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
         XCTAssertEqual(decodedStatus.bindHost, "127.0.0.1")
         XCTAssertEqual(decodedStatus.tunnelPort, port)
         XCTAssertTrue(decodedStatus.relayAuthenticated)
-        XCTAssertTrue(decodedStatus.vmDisplayAttached)
-        XCTAssertTrue(decodedStatus.vmKeyboardAttached)
-        XCTAssertTrue(decodedStatus.vmPointerAttached)
+        XCTAssertTrue(decodedStatus.vmInteractiveDesktopConfigured)
+        XCTAssertFalse(decodedStatus.vmDisplayAttached)
+        XCTAssertFalse(decodedStatus.vmKeyboardAttached)
+        XCTAssertFalse(decodedStatus.vmPointerAttached)
 
         // 4. POST /v1/desktop/screenshot
         var shotReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/desktop/screenshot")!)
@@ -453,6 +475,102 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
         XCTAssertTrue(appRes.ok)
         XCTAssertEqual(appRes.target, "Safari")
         XCTAssertEqual(appRes.url, "https://example.com")
+    }
+
+    func testTimedOutDesktopTunnelRequestDoesNotExecuteQueuedSideEffectsAfter504() async throws {
+        final class BlockingDesktopBackend: OwnerDesktopBackend, @unchecked Sendable {
+            let backendName = "blocking-mock"
+            let screenshotStarted = DispatchSemaphore(value: 0)
+            let unblockScreenshot = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var _deliveredInputs: [OwnerDesktopInputRequest] = []
+            var deliveredInputs: [OwnerDesktopInputRequest] {
+                lock.lock()
+                defer { lock.unlock() }
+                return _deliveredInputs
+            }
+
+            func probeCapabilities() -> (accessibilityTrusted: Bool, screenCaptureAvailable: Bool, displayWidth: Int, displayHeight: Int) {
+                (true, true, 1920, 1080)
+            }
+
+            func captureScreenshot(format: String, maxBytes: Int) throws -> OwnerDesktopScreenshot {
+                screenshotStarted.signal()
+                _ = unblockScreenshot.wait(timeout: .now() + .seconds(5))
+                return OwnerDesktopScreenshot(
+                    format: format,
+                    width: 1920,
+                    height: 1080,
+                    bytesCount: 4,
+                    sha256: "deadbeef",
+                    dataBase64: Data([1, 2, 3, 4]).base64EncodedString(),
+                    capturedAt: "2026-12-22T00:00:00Z"
+                )
+            }
+
+            func performInput(_ request: OwnerDesktopInputRequest) throws -> OwnerDesktopInputResult {
+                lock.lock()
+                _deliveredInputs.append(request)
+                lock.unlock()
+                return OwnerDesktopInputResult(
+                    ok: true,
+                    action: request.action,
+                    delivered: true,
+                    dryRun: false,
+                    x: request.x,
+                    y: request.y,
+                    detail: "delivered"
+                )
+            }
+
+            func openApplication(_ request: OwnerDesktopOpenAppRequest) throws -> OwnerDesktopOpenAppResult {
+                OwnerDesktopOpenAppResult(ok: true, target: request.app ?? "app", url: request.url, launched: true, dryRun: false, detail: "ok")
+            }
+        }
+
+        let token = "ditto_timeout_test_token_123"
+        let blockingBackend = BlockingDesktopBackend()
+        let controller = try OwnerDesktopController(
+            config: OwnerDesktopConfig(accessPolicy: .ownerOnly, enabled: true, bindHost: "127.0.0.1", tunnelPort: 0),
+            backend: blockingBackend
+        )
+        let port = try await controller.startLoopbackTunnel(authToken: token, requestTimeoutSeconds: 0.15)
+        defer {
+            blockingBackend.unblockScreenshot.signal()
+            Task { await controller.stopLoopbackTunnel() }
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // 1. Start a slow screenshot request that occupies the OwnerDesktopController actor
+        var slowReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/desktop/screenshot")!)
+        slowReq.httpMethod = "POST"
+        slowReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        slowReq.httpBody = Data("{\"format\":\"png\"}".utf8)
+        let slowTask = Task { try await session.data(for: slowReq) }
+
+        // Wait until the actor is definitely blocked inside captureScreenshot
+        XCTAssertEqual(blockingBackend.screenshotStarted.wait(timeout: .now() + .seconds(3)), .success)
+
+        // 2. Send a queued input request; it MUST time out with HTTP 504 after ~150ms
+        var inputReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/desktop/input")!)
+        inputReq.httpMethod = "POST"
+        inputReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        inputReq.httpBody = Data("{\"action\":\"click\",\"x\":50,\"y\":60,\"dryRun\":false}".utf8)
+        let (_, inputResp) = try await session.data(for: inputReq)
+        XCTAssertEqual((inputResp as? HTTPURLResponse)?.statusCode, 504, "Expected 504 Gateway Timeout for queued input request")
+
+        // 3. Unblock the slow screenshot and wait briefly for any queued actor work to drain
+        blockingBackend.unblockScreenshot.signal()
+        _ = try? await slowTask.value
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        // 4. Verify the timed-out input request NEVER executed after the 504!
+        XCTAssertTrue(
+            blockingBackend.deliveredInputs.isEmpty,
+            "Timed-out desktop_input request must NEVER execute after returning 504 (got \(blockingBackend.deliveredInputs.count) deliveries)"
+        )
     }
 
     func testSandboxedWorkspaceExecutorHandlesAllDesktopJobsAndValidatesNativeDryRun() async throws {

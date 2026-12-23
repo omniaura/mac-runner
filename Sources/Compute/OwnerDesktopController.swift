@@ -18,6 +18,7 @@ enum OwnerDesktopError: LocalizedError, Equatable {
     case commandFailed(String)
     case screenCaptureFailed(String)
     case tunnelBindFailed(String)
+    case requestTimedOut(String)
 
     var errorDescription: String? {
         switch self {
@@ -41,6 +42,8 @@ enum OwnerDesktopError: LocalizedError, Equatable {
             return "Desktop screen capture failed: \(reason)"
         case .tunnelBindFailed(let reason):
             return "Failed to bind loopback remote desktop tunnel: \(reason)"
+        case .requestTimedOut(let reason):
+            return "Desktop request timed out before execution: \(reason)"
         }
     }
 }
@@ -119,6 +122,9 @@ struct OwnerDesktopStatus: Codable, Sendable, Equatable {
     var screenCaptureAvailable: Bool
     var screenSharingListeningLoopback: Bool
     var virtualizationSupported: Bool
+    /// True when this worker is configured to attach interactive desktop devices to started VMs.
+    var vmInteractiveDesktopConfigured: Bool
+    /// Live VM device attachment state (true only while at least one VM with that device plan is running).
     var vmDisplayAttached: Bool
     var vmKeyboardAttached: Bool
     var vmPointerAttached: Bool
@@ -583,10 +589,42 @@ struct NativeMacOSDesktopBackend: OwnerDesktopBackend {
 /// - Refuses to start if `accessPolicy != .ownerOnly` or `enabled == false`.
 /// - Constant-time bearer token authentication (`SidecarAuth.verifyBearerHeader`) on every route.
 /// - Zero unauthenticated endpoints; token is never logged.
+/// Synchronizes request timeout (504) with queued actor execution so a desktop request
+/// that has already timed out can NEVER run side-effecting input or app-launch actions later.
+final class OwnerDesktopRequestExpirationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var expired = false
+    private var started = false
+
+    func markExpired() {
+        lock.lock()
+        expired = true
+        lock.unlock()
+    }
+
+    func beginExecutionOrThrow() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if expired {
+            throw OwnerDesktopError.requestTimedOut("Request expired while queued; skipping desktop side effect")
+        }
+        started = true
+    }
+
+    var isExpired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return expired
+    }
+}
+
 final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
+    static let defaultRequestTimeoutSeconds: TimeInterval = 30.0
+
     let config: OwnerDesktopConfig
     private let authToken: String
     private let controller: OwnerDesktopController
+    private let requestTimeoutSeconds: TimeInterval
 
     private let lock = NSLock()
     private var listenFD: Int32 = -1
@@ -609,7 +647,8 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
     init(
         config: OwnerDesktopConfig,
         authToken: String,
-        controller: OwnerDesktopController
+        controller: OwnerDesktopController,
+        requestTimeoutSeconds: TimeInterval = OwnerDesktopLoopbackTunnel.defaultRequestTimeoutSeconds
     ) throws {
         try config.validate()
         guard config.enabled else {
@@ -621,6 +660,7 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
         self.config = config
         self.authToken = authToken
         self.controller = controller
+        self.requestTimeoutSeconds = max(0.05, requestTimeoutSeconds)
     }
 
     deinit {
@@ -792,8 +832,9 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
             var data: Data = Data()
         }
         let box = Box()
+        let expirationGate = OwnerDesktopRequestExpirationGate()
 
-        Task {
+        let task = Task {
             do {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
@@ -808,20 +849,21 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
                     let req = rawRequest.body.isEmpty ? Req(format: nil, maxBytes: nil) : try JSONDecoder().decode(Req.self, from: rawRequest.body)
                     let shot = try await controller.captureScreenshot(
                         format: req.format ?? "png",
-                        maxBytes: req.maxBytes ?? NativeMacOSDesktopBackend.defaultMaxScreenshotBytes
+                        maxBytes: req.maxBytes ?? NativeMacOSDesktopBackend.defaultMaxScreenshotBytes,
+                        expirationGate: expirationGate
                     )
                     box.status = 200
                     box.statusText = "OK"
                     box.data = try encoder.encode(shot)
                 case ("POST", "/v1/desktop/input"):
                     let req = try JSONDecoder().decode(OwnerDesktopInputRequest.self, from: rawRequest.body)
-                    let res = try await controller.performInput(req)
+                    let res = try await controller.performInput(req, expirationGate: expirationGate)
                     box.status = 200
                     box.statusText = "OK"
                     box.data = try encoder.encode(res)
                 case ("POST", "/v1/desktop/open-app"):
                     let req = try JSONDecoder().decode(OwnerDesktopOpenAppRequest.self, from: rawRequest.body)
-                    let res = try await controller.openApplication(req)
+                    let res = try await controller.openApplication(req, expirationGate: expirationGate)
                     box.status = 200
                     box.statusText = "OK"
                     box.data = try encoder.encode(res)
@@ -838,8 +880,12 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
             sema.signal()
         }
 
-        let waitResult = sema.wait(timeout: .now() + .seconds(30))
+        let timeoutMs = max(50, Int(requestTimeoutSeconds * 1000))
+        let waitResult = sema.wait(timeout: .now() + .milliseconds(timeoutMs))
         if waitResult == .timedOut {
+            // Mark expired BEFORE cancelling so any queued actor hop refuses to run side effects.
+            expirationGate.markExpired()
+            task.cancel()
             sendJSONResponse(fd: clientFD, status: 504, statusText: "Gateway Timeout", body: ["error": "desktop request timed out"])
             return
         }
@@ -944,6 +990,7 @@ actor OwnerDesktopController {
     private var tunnel: OwnerDesktopLoopbackTunnel?
     private var relayAuthenticated: Bool = false
     private var vmBaseImageConfigured: Bool
+    private var attachedVMDevices: [String: VMDeviceLockdownPlan] = [:]
 
     init(
         config: OwnerDesktopConfig,
@@ -958,7 +1005,10 @@ actor OwnerDesktopController {
 
     /// Starts the authenticated loopback-only (`127.0.0.1`) remote desktop tunnel.
     @discardableResult
-    func startLoopbackTunnel(authToken: String) throws -> UInt16 {
+    func startLoopbackTunnel(
+        authToken: String,
+        requestTimeoutSeconds: TimeInterval = OwnerDesktopLoopbackTunnel.defaultRequestTimeoutSeconds
+    ) throws -> UInt16 {
         try ensureAllowed()
         if let existing = tunnel, existing.isRunning {
             return existing.boundPort
@@ -966,7 +1016,8 @@ actor OwnerDesktopController {
         let created = try OwnerDesktopLoopbackTunnel(
             config: config,
             authToken: authToken,
-            controller: self
+            controller: self,
+            requestTimeoutSeconds: requestTimeoutSeconds
         )
         let port = try created.start()
         self.tunnel = created
@@ -980,6 +1031,21 @@ actor OwnerDesktopController {
 
     func setRelayAuthenticated(_ authenticated: Bool) {
         relayAuthenticated = authenticated
+    }
+
+    /// Records the live device attachment plan for a running VM lease.
+    func recordVMDevicesAttached(leaseId: String, plan: VMDeviceLockdownPlan) {
+        attachedVMDevices[leaseId] = plan
+    }
+
+    /// Clears recorded device attachment state when a VM lease stops or is destroyed.
+    func recordVMDevicesDetached(leaseId: String) {
+        attachedVMDevices.removeValue(forKey: leaseId)
+    }
+
+    /// Clears all recorded VM device attachment state (e.g. during full worker cleanup).
+    func clearAllAttachedVMDevices() {
+        attachedVMDevices.removeAll()
     }
 
     func currentTunnelPort() -> UInt16? {
@@ -1002,6 +1068,10 @@ actor OwnerDesktopController {
             ? nil
             : "No macOS guest .ipsw/.img base image configured yet; Virtualization.framework VMDeviceLockdownPlan attaches display + USB keyboard + pointer/trackpad under ownerInteractiveDesktop once a macOS base image is provisioned. Owner-only interactive desktop jobs execute over authenticated loopback tunnel."
 
+        let displayAttached = attachedVMDevices.values.contains { $0.attachesGraphicsFramebuffer }
+        let keyboardAttached = attachedVMDevices.values.contains { $0.attachesUSBKeyboard }
+        let pointerAttached = attachedVMDevices.values.contains { $0.attachesPointingDevice }
+
         return OwnerDesktopStatus(
             enabled: config.enabled && config.accessPolicy == .ownerOnly,
             accessPolicy: config.accessPolicy.rawValue,
@@ -1016,9 +1086,10 @@ actor OwnerDesktopController {
             screenCaptureAvailable: caps.screenCaptureAvailable,
             screenSharingListeningLoopback: vncLoopback,
             virtualizationSupported: vzSupported,
-            vmDisplayAttached: config.enabled && config.accessPolicy == .ownerOnly,
-            vmKeyboardAttached: config.enabled && config.accessPolicy == .ownerOnly,
-            vmPointerAttached: config.enabled && config.accessPolicy == .ownerOnly,
+            vmInteractiveDesktopConfigured: config.enabled && config.accessPolicy == .ownerOnly,
+            vmDisplayAttached: displayAttached,
+            vmKeyboardAttached: keyboardAttached,
+            vmPointerAttached: pointerAttached,
             vmBaseImageConfigured: vmBaseImageConfigured,
             vmGuestImageNote: note
         )
@@ -1026,19 +1097,29 @@ actor OwnerDesktopController {
 
     func captureScreenshot(
         format: String = "png",
-        maxBytes: Int = NativeMacOSDesktopBackend.defaultMaxScreenshotBytes
+        maxBytes: Int = NativeMacOSDesktopBackend.defaultMaxScreenshotBytes,
+        expirationGate: OwnerDesktopRequestExpirationGate? = nil
     ) throws -> OwnerDesktopScreenshot {
         try ensureAllowed()
+        try ensureNotExpired(expirationGate)
         return try backend.captureScreenshot(format: format, maxBytes: maxBytes)
     }
 
-    func performInput(_ request: OwnerDesktopInputRequest) throws -> OwnerDesktopInputResult {
+    func performInput(
+        _ request: OwnerDesktopInputRequest,
+        expirationGate: OwnerDesktopRequestExpirationGate? = nil
+    ) throws -> OwnerDesktopInputResult {
         try ensureAllowed()
+        try ensureNotExpired(expirationGate)
         return try backend.performInput(request)
     }
 
-    func openApplication(_ request: OwnerDesktopOpenAppRequest) throws -> OwnerDesktopOpenAppResult {
+    func openApplication(
+        _ request: OwnerDesktopOpenAppRequest,
+        expirationGate: OwnerDesktopRequestExpirationGate? = nil
+    ) throws -> OwnerDesktopOpenAppResult {
         try ensureAllowed()
+        try ensureNotExpired(expirationGate)
         return try backend.openApplication(request)
     }
 
@@ -1046,6 +1127,13 @@ actor OwnerDesktopController {
     static func encodeJSONValue<T: Encodable>(_ value: T) throws -> WorkerJSONValue {
         let data = try JSONEncoder().encode(value)
         return try JSONDecoder().decode(WorkerJSONValue.self, from: data)
+    }
+
+    private func ensureNotExpired(_ expirationGate: OwnerDesktopRequestExpirationGate?) throws {
+        if Task.isCancelled {
+            throw OwnerDesktopError.requestTimedOut("Request task was cancelled before execution")
+        }
+        try expirationGate?.beginExecutionOrThrow()
     }
 
     private func ensureAllowed() throws {
