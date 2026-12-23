@@ -378,6 +378,10 @@ swift build
 swift test
 ```
 
+## Security
+
+Report all security vulnerabilities, pentest findings, and Bittensor SN118 `mac_runner_security` PoPI submissions privately via [GitHub Private Vulnerability Reporting (PVR)](https://github.com/ditto-assistant/mac-runner/security/advisories/new) — never via public issues or public PRs. See [SECURITY.md](SECURITY.md) for the disclosure policy and SN118 PoPI rubric, and [.agents/skills/sn118-security-popi/SKILL.md](.agents/skills/sn118-security-popi/SKILL.md) for the autonomous agent workflow.
+
 ## Contributing
 
 We welcome contributions! External pull requests targeting `main` require accepting the [Ditto Contributor License Agreement (v1)](CLA.md) by commenting:
