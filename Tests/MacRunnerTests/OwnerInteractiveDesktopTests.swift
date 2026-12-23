@@ -558,8 +558,10 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
         inputReq.httpMethod = "POST"
         inputReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         inputReq.httpBody = Data("{\"action\":\"click\",\"x\":50,\"y\":60,\"dryRun\":false}".utf8)
-        let (_, inputResp) = try await session.data(for: inputReq)
+        let (inputData, inputResp) = try await session.data(for: inputReq)
         XCTAssertEqual((inputResp as? HTTPURLResponse)?.statusCode, 504, "Expected 504 Gateway Timeout for queued input request")
+        let timeoutPayload = try JSONDecoder().decode([String: String].self, from: inputData)
+        XCTAssertEqual(timeoutPayload["inProgress"], "false")
 
         // 3. Unblock the slow screenshot and wait briefly for any queued actor work to drain
         blockingBackend.unblockScreenshot.signal()
@@ -571,6 +573,22 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
             blockingBackend.deliveredInputs.isEmpty,
             "Timed-out desktop_input request must NEVER execute after returning 504 (got \(blockingBackend.deliveredInputs.count) deliveries)"
         )
+
+        // 5. Verify OwnerDesktopRequestExpirationGate enforces its monotonic deadline even before
+        // markExpiredAndCheckIfStarted() is called (eliminating handler-vs-actor timeout race).
+        let deadlineGate = OwnerDesktopRequestExpirationGate(timeoutSeconds: 0.05)
+        try await Task.sleep(nanoseconds: 70_000_000)
+        XCTAssertThrowsError(try deadlineGate.beginExecutionOrThrow()) { error in
+            guard case OwnerDesktopError.requestTimedOut = error else {
+                return XCTFail("Expected OwnerDesktopError.requestTimedOut, got \(error)")
+            }
+        }
+        XCTAssertFalse(deadlineGate.markExpiredAndCheckIfStarted())
+
+        // And when execution already started before timeout, markExpiredAndCheckIfStarted reports true.
+        let startedGate = OwnerDesktopRequestExpirationGate(timeoutSeconds: 5.0)
+        XCTAssertNoThrow(try startedGate.beginExecutionOrThrow())
+        XCTAssertTrue(startedGate.markExpiredAndCheckIfStarted())
     }
 
     func testSandboxedWorkspaceExecutorHandlesAllDesktopJobsAndValidatesNativeDryRun() async throws {

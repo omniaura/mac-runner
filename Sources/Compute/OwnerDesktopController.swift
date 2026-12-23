@@ -590,22 +590,33 @@ struct NativeMacOSDesktopBackend: OwnerDesktopBackend {
 /// - Constant-time bearer token authentication (`SidecarAuth.verifyBearerHeader`) on every route.
 /// - Zero unauthenticated endpoints; token is never logged.
 /// Synchronizes request timeout (504) with queued actor execution so a desktop request
-/// that has already timed out can NEVER run side-effecting input or app-launch actions later.
+/// whose deadline has elapsed can NEVER begin side-effecting input or app-launch actions later,
+/// and the timeout handler can tell whether execution had already started before the deadline.
 final class OwnerDesktopRequestExpirationGate: @unchecked Sendable {
     private let lock = NSLock()
+    private let deadlineUptime: TimeInterval
     private var expired = false
     private var started = false
 
-    func markExpired() {
+    init(timeoutSeconds: TimeInterval) {
+        self.deadlineUptime = ProcessInfo.processInfo.systemUptime + max(0.05, timeoutSeconds)
+    }
+
+    /// Marks the request expired and returns `true` if side-effect execution had already begun
+    /// prior to expiration (so callers receive an explicit indeterminate-outcome signal).
+    @discardableResult
+    func markExpiredAndCheckIfStarted() -> Bool {
         lock.lock()
+        defer { lock.unlock() }
         expired = true
-        lock.unlock()
+        return started
     }
 
     func beginExecutionOrThrow() throws {
         lock.lock()
         defer { lock.unlock() }
-        if expired {
+        if expired || ProcessInfo.processInfo.systemUptime >= deadlineUptime {
+            expired = true
             throw OwnerDesktopError.requestTimedOut("Request expired while queued; skipping desktop side effect")
         }
         started = true
@@ -614,7 +625,7 @@ final class OwnerDesktopRequestExpirationGate: @unchecked Sendable {
     var isExpired: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return expired
+        return expired || ProcessInfo.processInfo.systemUptime >= deadlineUptime
     }
 }
 
@@ -832,7 +843,7 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
             var data: Data = Data()
         }
         let box = Box()
-        let expirationGate = OwnerDesktopRequestExpirationGate()
+        let expirationGate = OwnerDesktopRequestExpirationGate(timeoutSeconds: requestTimeoutSeconds)
 
         let task = Task {
             do {
@@ -883,10 +894,31 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
         let timeoutMs = max(50, Int(requestTimeoutSeconds * 1000))
         let waitResult = sema.wait(timeout: .now() + .milliseconds(timeoutMs))
         if waitResult == .timedOut {
-            // Mark expired BEFORE cancelling so any queued actor hop refuses to run side effects.
-            expirationGate.markExpired()
+            // Mark expired BEFORE cancelling; gate also checks deadlineUptime under lock so
+            // no queued actor hop can begin a side effect after the timeout window expires.
+            let alreadyStarted = expirationGate.markExpiredAndCheckIfStarted()
             task.cancel()
-            sendJSONResponse(fd: clientFD, status: 504, statusText: "Gateway Timeout", body: ["error": "desktop request timed out"])
+            if alreadyStarted {
+                sendJSONResponse(
+                    fd: clientFD,
+                    status: 504,
+                    statusText: "Gateway Timeout",
+                    body: [
+                        "error": "desktop request timed out while already executing (outcome indeterminate)",
+                        "inProgress": "true"
+                    ]
+                )
+            } else {
+                sendJSONResponse(
+                    fd: clientFD,
+                    status: 504,
+                    statusText: "Gateway Timeout",
+                    body: [
+                        "error": "desktop request timed out before execution",
+                        "inProgress": "false"
+                    ]
+                )
+            }
             return
         }
         sendRawResponse(fd: clientFD, status: box.status, statusText: box.statusText, body: box.data)

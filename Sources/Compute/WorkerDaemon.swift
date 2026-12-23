@@ -1882,8 +1882,9 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             do {
                 let payload = try job.payload?.decodePayload(LifecycleVMJobPayload.self)
                 let leaseId = try SandboxedWorkspaceExecutor.validateLeaseID(payload?.leaseId ?? job.leaseId)
-                if let vmID = leaseToVMID.removeValue(forKey: leaseId) {
+                if let vmID = leaseToVMID[leaseId] {
                     try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+                    leaseToVMID.removeValue(forKey: leaseId)
                 }
                 await desktopController?.recordVMDevicesDetached(leaseId: leaseId)
                 return .completed(.object(["ok": .bool(true)]))
@@ -2135,11 +2136,23 @@ actor WorkerDaemon {
         }
 
         // 4b. Fail-closed check against backend-assigned access policy BEFORE starting
-        // interactive desktop or entering the job poll loop. If the control plane downgraded
-        // an owner_only worker to public_pool (or any non-owner_only policy), refuse to proceed.
+        // interactive desktop or entering the job poll loop. If the control plane assigns a
+        // different access policy than configured (e.g. downgrades owner_only to public_pool),
+        // refuse to proceed.
         let effectiveAccessPolicy = enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue
         let effectiveEgressPolicy = enrollResp.node.egressPolicy ?? config.egressPolicy.rawValue
 
+        if effectiveAccessPolicy != config.accessPolicy.rawValue {
+            await teardownTransport()
+            if config.enableDesktop || desktopController != nil {
+                throw OwnerDesktopError.forbiddenInPublicPool(
+                    "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)' (expected '\(config.accessPolicy.rawValue)'); refusing to enable interactive desktop"
+                )
+            }
+            throw WorkerDaemonError.driverError(
+                "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)' but worker configured '\(config.accessPolicy.rawValue)'; refusing to proceed"
+            )
+        }
         if (config.enableDesktop || desktopController != nil) &&
             effectiveAccessPolicy != WorkerAccessPolicy.ownerOnly.rawValue {
             await teardownTransport()
