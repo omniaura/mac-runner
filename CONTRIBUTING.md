@@ -24,6 +24,10 @@ I agree to the Ditto Contributor License Agreement (v1).
 
 The `cla/accepted` status check verifies acceptance automatically (organization members/owners and trusted automation bots are exempt).
 
+## Security & Vulnerability Reporting
+
+Do **not** open public issues or public pull requests for security vulnerabilities, exploits, or SN118 `mac_runner_security` PoPI submissions. Submit all findings privately via [GitHub Private Vulnerability Reporting (PVR)](https://github.com/ditto-assistant/mac-runner/security/advisories/new) following [SECURITY.md](SECURITY.md) (autonomous agents: see [.agents/skills/sn118-security-popi/SKILL.md](.agents/skills/sn118-security-popi/SKILL.md)).
+
 ## Commit Convention
 
 We use [Conventional Commits](https://www.conventionalcommits.org/) for automatic semantic versioning.
