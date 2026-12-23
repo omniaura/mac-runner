@@ -13,6 +13,8 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
     var attachesSerialConsole: Bool
     var attachesGraphicsFramebuffer: Bool
     var attachesHIDInput: Bool
+    var attachesUSBKeyboard: Bool
+    var attachesPointingDevice: Bool
     var attachesAudioOrCamera: Bool
     var attachesUSBControllers: Bool
     var attachesMemoryBalloon: Bool
@@ -33,6 +35,25 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
             !attachesSerialConsole &&
             !attachesGraphicsFramebuffer &&
             !attachesHIDInput &&
+            !attachesUSBKeyboard &&
+            !attachesPointingDevice &&
+            !attachesAudioOrCamera &&
+            !attachesUSBControllers &&
+            !attachesMemoryBalloon &&
+            !usesHostNAT
+    }
+
+    /// True when the VM attaches full interactive macOS desktop hardware
+    /// (`VZMacGraphicsDeviceConfiguration` + `VZUSBKeyboardConfiguration` + pointing device)
+    /// while preserving zero host mounts, zero clipboard, zero serial ports, and zero host NAT.
+    var isOwnerInteractiveDesktopReady: Bool {
+        attachesGraphicsFramebuffer &&
+            attachesHIDInput &&
+            attachesUSBKeyboard &&
+            attachesPointingDevice &&
+            !attachesHostDirectorySharing &&
+            !attachesClipboardConsole &&
+            !attachesSerialConsole &&
             !attachesAudioOrCamera &&
             !attachesUSBControllers &&
             !attachesMemoryBalloon &&
@@ -40,14 +61,19 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
     }
 
     static func plan(for profile: VMProfile) -> VMDeviceLockdownPlan {
-        let allowDisplay = profile.enableParavirtualizedGPU && profile.securityPolicy.allowHostFramebufferCapture
+        let interactiveDesktop = profile.securityPolicy.allowInteractiveDesktop &&
+            profile.securityPolicy.allowHostFramebufferCapture
+        let allowDisplay = interactiveDesktop ||
+            (profile.enableParavirtualizedGPU && profile.securityPolicy.allowHostFramebufferCapture)
         let netAttachment = profile.securityPolicy.networkPolicy.attachmentKind
         return VMDeviceLockdownPlan(
             attachesHostDirectorySharing: false, // Never attached in multi-tenant VMs
             attachesClipboardConsole: false,     // Zero VZSpiceAgent / console devices
             attachesSerialConsole: false,        // Never attach host-logged serial ports
             attachesGraphicsFramebuffer: allowDisplay,
-            attachesHIDInput: false,
+            attachesHIDInput: interactiveDesktop,
+            attachesUSBKeyboard: interactiveDesktop,
+            attachesPointingDevice: interactiveDesktop,
             attachesAudioOrCamera: false,
             attachesUSBControllers: false,
             attachesMemoryBalloon: false,
@@ -354,9 +380,12 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
 
         let devicePlan = VMDeviceLockdownPlan.plan(for: profile)
 
-        // Paravirtualized Metal GPU (required for Apple Silicon ML / MLX / Xcode workloads).
-        // In Tier 2 Confidential mode (`allowHostFramebufferCapture == false`), attach zero
-        // host-capturable display / HID / audio / USB / balloon / console surfaces.
+        // Paravirtualized Metal GPU (required for Apple Silicon ML / MLX / Xcode workloads & macOS GUI).
+        // - In Tier 2 Confidential / public_pool (`allowHostFramebufferCapture == false`, `allowInteractiveDesktop == false`),
+        //   attach zero host-capturable display / HID / audio / USB / balloon / console surfaces.
+        // - In explicit opt-in `owner_only` Interactive Desktop mode (`allowInteractiveDesktop == true`),
+        //   attach `VZMacGraphicsDeviceConfiguration` + `VZUSBKeyboardConfiguration` +
+        //   `VZUSBScreenCoordinatePointingDeviceConfiguration` (+ `VZMacTrackpadConfiguration` on macOS 13+).
         if devicePlan.attachesGraphicsFramebuffer {
             let graphics = VZMacGraphicsDeviceConfiguration()
             graphics.displays = [
@@ -370,8 +399,22 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         } else {
             config.graphicsDevices = []
         }
-        config.keyboards = []
-        config.pointingDevices = []
+
+        if devicePlan.attachesUSBKeyboard {
+            config.keyboards = [VZUSBKeyboardConfiguration()]
+        } else {
+            config.keyboards = []
+        }
+
+        if devicePlan.attachesPointingDevice {
+            config.pointingDevices = [
+                VZUSBScreenCoordinatePointingDeviceConfiguration(),
+                VZMacTrackpadConfiguration()
+            ]
+        } else {
+            config.pointingDevices = []
+        }
+
         config.audioDevices = []
         config.usbControllers = []
         config.memoryBalloonDevices = []

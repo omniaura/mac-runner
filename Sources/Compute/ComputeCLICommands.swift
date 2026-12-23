@@ -672,6 +672,11 @@ struct WorkerCommand: Equatable {
     var selfTestRelay: Bool = false
     var readyFilePath: String?
     var relayTLSCACertPath: String?
+    var enableDesktop: Bool = false
+    var desktopTunnelPort: UInt16 = 0
+    var vmBaseImagePath: String?
+    var vmHardwareModelPath: String?
+    var vmAuxStoragePath: String?
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
@@ -679,6 +684,8 @@ struct WorkerCommand: Equatable {
                                                       [--access-policy owner_only|public_pool]
                                                       [--egress-policy ditto_relay]
                                                       [--driver virtualization|sandboxed-workspace]
+                                                      [--enable-desktop] [--desktop-tunnel-port <0-65535>]
+                                                      [--vm-base-image <path>] [--vm-hardware-model <path>] [--vm-aux-storage <path>]
                                                       [--sandbox] [--sandbox-profile <path>]
                                                       [--lease-root <path>] [--egress-relay <host:port>]
                                                       [--relay-ca-cert <path>]
@@ -710,6 +717,11 @@ struct WorkerCommand: Equatable {
         var selfTestRelay = false
         var readyFilePath: String?
         var relayTLSCACertPath: String?
+        var enableDesktop = false
+        var desktopTunnelPort: UInt16 = 0
+        var vmBaseImagePath: String?
+        var vmHardwareModelPath: String?
+        var vmAuxStoragePath: String?
 
         var i = 0
         while i < args.count {
@@ -812,6 +824,33 @@ struct WorkerCommand: Equatable {
                 }
                 relayTLSCACertPath = args[i + 1]
                 i += 2
+            case "--enable-desktop":
+                enableDesktop = true
+                i += 1
+            case "--desktop-tunnel-port":
+                guard i + 1 < args.count, let parsed = UInt16(args[i + 1]) else {
+                    return .failure(.message("--desktop-tunnel-port requires an integer between 0 and 65535"))
+                }
+                desktopTunnelPort = parsed
+                i += 2
+            case "--vm-base-image":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--vm-base-image requires a file path"))
+                }
+                vmBaseImagePath = args[i + 1]
+                i += 2
+            case "--vm-hardware-model":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--vm-hardware-model requires a file path"))
+                }
+                vmHardwareModelPath = args[i + 1]
+                i += 2
+            case "--vm-aux-storage":
+                guard i + 1 < args.count else {
+                    return .failure(.message("--vm-aux-storage requires a file path"))
+                }
+                vmAuxStoragePath = args[i + 1]
+                i += 2
             default:
                 return .failure(.message("Unknown option '\(arg)'"))
             }
@@ -855,6 +894,12 @@ struct WorkerCommand: Equatable {
         if accessPolicy == .publicPool, relayTLSCACertPath != nil {
             return .failure(.message("--relay-ca-cert is not supported with --access-policy public_pool"))
         }
+        if accessPolicy == .publicPool, enableDesktop {
+            return .failure(.message("--enable-desktop is unconditionally forbidden with --access-policy public_pool (owner_only required)"))
+        }
+        if enableDesktop && sandbox && sandboxProfilePath == nil {
+            return .failure(.message("--enable-desktop requires GUI/loopback-tunnel access and cannot be combined with the headless --sandbox outer profile (per-lease terminal jobs still run under Seatbelt)"))
+        }
 
         return .success(WorkerCommand(
             backendURL: parsedURL,
@@ -873,7 +918,12 @@ struct WorkerCommand: Equatable {
             allowDevAttestation: allowDevAttestation,
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath,
-            relayTLSCACertPath: relayTLSCACertPath
+            relayTLSCACertPath: relayTLSCACertPath,
+            enableDesktop: enableDesktop,
+            desktopTunnelPort: desktopTunnelPort,
+            vmBaseImagePath: vmBaseImagePath,
+            vmHardwareModelPath: vmHardwareModelPath,
+            vmAuxStoragePath: vmAuxStoragePath
         ))
     }
 
@@ -894,7 +944,12 @@ struct WorkerCommand: Equatable {
             allowDevAttestation: allowDevAttestation,
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath,
-            relayTLSCACertPath: relayTLSCACertPath
+            relayTLSCACertPath: relayTLSCACertPath,
+            enableDesktop: enableDesktop,
+            desktopTunnelPort: desktopTunnelPort,
+            vmBaseImagePath: vmBaseImagePath,
+            vmHardwareModelPath: vmHardwareModelPath,
+            vmAuxStoragePath: vmAuxStoragePath
         )
     }
 
