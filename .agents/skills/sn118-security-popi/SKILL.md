@@ -171,7 +171,7 @@ gh api \
   -F description=@/tmp/pvr-body.md
 ```
 
-After the private advisory is created and maintainers enable the advisory's **private temporary fork**, push your minimal fix + regression test branch **only** to that private advisory fork remote (never to a public fork) and comment on the advisory / private PR with:
+After the private advisory is created and maintainers enable the advisory's **private temporary fork**, push your minimal fix + regression test branch **only** to that private advisory fork remote (never to a public fork) and post the CLA text below **on the advisory-fork pull request itself** (`.github/workflows/cla.yml` scans pull-request comments, not advisory comments):
 
 ```text
 I agree to the Ditto Contributor License Agreement (v1).

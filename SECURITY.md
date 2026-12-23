@@ -53,7 +53,7 @@ To be eligible for triage and SN118 `mac_runner_security` PoPI scoring, your Git
    - Theoretical, speculative, or non-reproducible reports are rejected.
 4. **Optional Fix PR on the Advisory's Private Temporary Fork + CLA v1:**
    - You may submit a minimal fix and regression test using the PVR advisory's **private temporary fork** (never a public fork or public PR).
-   - External contributors must accept the [Ditto Contributor License Agreement (v1)](CLA.md) by posting this exact comment from the submitting GitHub account:
+   - External contributors must accept the [Ditto Contributor License Agreement (v1)](CLA.md) by posting this exact comment from the submitting GitHub account **on the advisory-fork pull request itself** (the CLA check scans PR comments, not advisory comments):
      ```text
      I agree to the Ditto Contributor License Agreement (v1).
      ```
