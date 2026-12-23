@@ -94,6 +94,11 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
     var requireInGuestE2ETunnel: Bool
     var secureWipeOnTeardown: Bool
 
+    /// Explicit opt-in interactive macOS desktop mode (display + USB keyboard + pointer/trackpad HID).
+    /// Strictly permitted ONLY for `owner_only` nodes; unconditionally rejected for `public_pool`
+    /// and Tier 2 Confidential leases!
+    var allowInteractiveDesktop: Bool
+
     static let strictMultiTenant = VMSecurityPolicy(
         allowHostFolderMounts: false,
         allowClipboardSharing: false,
@@ -103,7 +108,8 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         allowHostFramebufferCapture: true,
         requireInGuestEncryptedStorage: false,
         requireInGuestE2ETunnel: false,
-        secureWipeOnTeardown: false
+        secureWipeOnTeardown: false,
+        allowInteractiveDesktop: false
     )
 
     /// Tier 2 Confidential VM lockdown preset ("Operators can't fuck with renters").
@@ -117,8 +123,44 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         allowHostFramebufferCapture: false,
         requireInGuestEncryptedStorage: true,
         requireInGuestE2ETunnel: true,
-        secureWipeOnTeardown: true
+        secureWipeOnTeardown: true,
+        allowInteractiveDesktop: false
     )
+
+    /// Explicit opt-in `owner_only` Interactive Desktop preset.
+    /// Attaches paravirtualized macOS Metal GPU display (`VZMacGraphicsDeviceConfiguration`) +
+    /// USB keyboard (`VZUSBKeyboardConfiguration`) + screen-coordinate pointer / trackpad HID,
+    /// while keeping zero host folder mounts, zero clipboard sharing, zero serial ports, and
+    /// mandatory Ditto Egress Relay userspace networking.
+    /// NEVER eligible for `public_pool` or Tier 2 Confidential leases.
+    static let ownerInteractiveDesktop = VMSecurityPolicy(
+        allowHostFolderMounts: false,
+        allowClipboardSharing: false,
+        wipeEphemeralDiskOnTeardown: true,
+        networkPolicy: .egressTunnelDefault,
+        allowSerialConsoleLogging: false,
+        allowHostFramebufferCapture: true,
+        requireInGuestEncryptedStorage: false,
+        requireInGuestE2ETunnel: false,
+        secureWipeOnTeardown: true,
+        allowInteractiveDesktop: true
+    )
+
+    /// `owner_only` Interactive Desktop preset with an explicit egress tunnel configuration.
+    static func ownerInteractiveDesktop(egressTunnel: EgressTunnelConfig) -> VMSecurityPolicy {
+        VMSecurityPolicy(
+            allowHostFolderMounts: false,
+            allowClipboardSharing: false,
+            wipeEphemeralDiskOnTeardown: true,
+            networkPolicy: VMNetworkPolicy(mode: .egressTunnel, egressTunnel: egressTunnel, useUserspaceBridge: true),
+            allowSerialConsoleLogging: false,
+            allowHostFramebufferCapture: true,
+            requireInGuestEncryptedStorage: false,
+            requireInGuestE2ETunnel: false,
+            secureWipeOnTeardown: true,
+            allowInteractiveDesktop: true
+        )
+    }
 
     /// Tier 2 Confidential preset paired with an explicit egress tunnel so renter traffic
     /// never leaks the operator's IP.
@@ -132,7 +174,8 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
             allowHostFramebufferCapture: false,
             requireInGuestEncryptedStorage: true,
             requireInGuestE2ETunnel: true,
-            secureWipeOnTeardown: true
+            secureWipeOnTeardown: true,
+            allowInteractiveDesktop: false
         )
     }
 
@@ -145,7 +188,8 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         allowHostFramebufferCapture: Bool = true,
         requireInGuestEncryptedStorage: Bool = false,
         requireInGuestE2ETunnel: Bool = false,
-        secureWipeOnTeardown: Bool = false
+        secureWipeOnTeardown: Bool = false,
+        allowInteractiveDesktop: Bool = false
     ) {
         self.allowHostFolderMounts = allowHostFolderMounts
         self.allowClipboardSharing = allowClipboardSharing
@@ -156,6 +200,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         self.requireInGuestEncryptedStorage = requireInGuestEncryptedStorage
         self.requireInGuestE2ETunnel = requireInGuestE2ETunnel
         self.secureWipeOnTeardown = secureWipeOnTeardown
+        self.allowInteractiveDesktop = allowInteractiveDesktop
     }
 
     init(from decoder: Decoder) throws {
@@ -169,9 +214,11 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         requireInGuestEncryptedStorage = try c.decodeIfPresent(Bool.self, forKey: .requireInGuestEncryptedStorage) ?? false
         requireInGuestE2ETunnel = try c.decodeIfPresent(Bool.self, forKey: .requireInGuestE2ETunnel) ?? false
         secureWipeOnTeardown = try c.decodeIfPresent(Bool.self, forKey: .secureWipeOnTeardown) ?? false
+        allowInteractiveDesktop = try c.decodeIfPresent(Bool.self, forKey: .allowInteractiveDesktop) ?? false
     }
 
-    /// True when all Tier 2 VM lockdown invariants are satisfied (including zero host NAT).
+    /// True when all Tier 2 VM lockdown invariants are satisfied (including zero host NAT
+    /// and strictly zero interactive desktop / HID / framebuffer surfaces).
     var isTier2LockdownCompliant: Bool {
         !allowHostFolderMounts &&
             !allowClipboardSharing &&
@@ -179,6 +226,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
             networkPolicy.attachmentKind != .hostNAT &&
             !allowSerialConsoleLogging &&
             !allowHostFramebufferCapture &&
+            !allowInteractiveDesktop &&
             requireInGuestEncryptedStorage &&
             requireInGuestE2ETunnel &&
             secureWipeOnTeardown
@@ -191,11 +239,33 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         guard !allowClipboardSharing else {
             throw MacOSVMError.securityPolicyViolation("Clipboard sharing is forbidden in multi-tenant macOS VMs")
         }
+        if allowInteractiveDesktop && !allowHostFramebufferCapture {
+            throw MacOSVMError.securityPolicyViolation("Interactive desktop requires allowHostFramebufferCapture == true")
+        }
         try networkPolicy.validate()
         guard networkPolicy.attachmentKind != .hostNAT else {
             throw MacOSVMError.securityPolicyViolation(
                 "VZNATNetworkDeviceAttachment (host vmnet NAT / isolated mode) is unconditionally forbidden in multi-tenant and Tier 2 VMs; use egress-tunnel (VZFileHandleNetworkDeviceAttachment) or none (air-gapped)"
             )
+        }
+    }
+
+    /// Strict validation against a worker access policy: `public_pool` MUST fail-closed on any
+    /// interactive desktop, HID input, or host framebuffer capture surface.
+    func validate(forAccessPolicy accessPolicy: WorkerAccessPolicy) throws {
+        try validateForMultiTenant()
+        if accessPolicy == .publicPool {
+            guard !allowInteractiveDesktop else {
+                throw MacOSVMError.securityPolicyViolation(
+                    "Interactive desktop mode (allowInteractiveDesktop) is unconditionally forbidden in public_pool"
+                )
+            }
+            guard !allowHostFramebufferCapture else {
+                throw MacOSVMError.securityPolicyViolation(
+                    "Host framebuffer capture (allowHostFramebufferCapture) is unconditionally forbidden in public_pool"
+                )
+            }
+            try validateForTier2Confidential()
         }
     }
 
@@ -212,6 +282,9 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         }
         guard !allowHostFramebufferCapture else {
             throw MacOSVMError.securityPolicyViolation("Host framebuffer capture is forbidden in Tier 2 confidential VMs")
+        }
+        guard !allowInteractiveDesktop else {
+            throw MacOSVMError.securityPolicyViolation("Interactive desktop / HID input is unconditionally forbidden in Tier 2 confidential VMs")
         }
         guard requireInGuestEncryptedStorage else {
             throw MacOSVMError.securityPolicyViolation("Tier 2 confidential VMs require in-guest encrypted storage")

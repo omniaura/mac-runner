@@ -36,7 +36,44 @@ struct WorkerReadyStatus: Codable, Sendable, Equatable {
     var relayConnected: Bool
     var relayEgressIp: String?
     var sandboxed: Bool
+    var desktopEnabled: Bool
+    var desktopTunnelPort: UInt16?
     var pid: Int32
+
+    init(
+        nodeId: String,
+        accessPolicy: String,
+        egressPolicy: String,
+        relayConnected: Bool,
+        relayEgressIp: String?,
+        sandboxed: Bool,
+        desktopEnabled: Bool = false,
+        desktopTunnelPort: UInt16? = nil,
+        pid: Int32
+    ) {
+        self.nodeId = nodeId
+        self.accessPolicy = accessPolicy
+        self.egressPolicy = egressPolicy
+        self.relayConnected = relayConnected
+        self.relayEgressIp = relayEgressIp
+        self.sandboxed = sandboxed
+        self.desktopEnabled = desktopEnabled
+        self.desktopTunnelPort = desktopTunnelPort
+        self.pid = pid
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nodeId = try c.decode(String.self, forKey: .nodeId)
+        accessPolicy = try c.decode(String.self, forKey: .accessPolicy)
+        egressPolicy = try c.decode(String.self, forKey: .egressPolicy)
+        relayConnected = try c.decode(Bool.self, forKey: .relayConnected)
+        relayEgressIp = try c.decodeIfPresent(String.self, forKey: .relayEgressIp)
+        sandboxed = try c.decode(Bool.self, forKey: .sandboxed)
+        desktopEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopEnabled) ?? false
+        desktopTunnelPort = try c.decodeIfPresent(UInt16.self, forKey: .desktopTunnelPort)
+        pid = try c.decode(Int32.self, forKey: .pid)
+    }
 }
 
 /// Runtime configuration for `WorkerDaemon`.
@@ -60,6 +97,11 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
     var relayTimeoutSeconds: Int
     var relayTLSCACertPath: String?
     var attestationStorageDirectory: URL?
+    var enableDesktop: Bool
+    var desktopTunnelPort: UInt16
+    var vmBaseImagePath: String?
+    var vmHardwareModelPath: String?
+    var vmAuxStoragePath: String?
 
     init(
         backendURL: URL,
@@ -79,7 +121,12 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         readyFilePath: String? = nil,
         relayTimeoutSeconds: Int = 5,
         relayTLSCACertPath: String? = nil,
-        attestationStorageDirectory: URL? = nil
+        attestationStorageDirectory: URL? = nil,
+        enableDesktop: Bool = false,
+        desktopTunnelPort: UInt16 = 0,
+        vmBaseImagePath: String? = nil,
+        vmHardwareModelPath: String? = nil,
+        vmAuxStoragePath: String? = nil
     ) {
         self.backendURL = backendURL
         self.apiToken = apiToken
@@ -99,10 +146,15 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         self.relayTimeoutSeconds = max(1, relayTimeoutSeconds)
         self.relayTLSCACertPath = relayTLSCACertPath
         self.attestationStorageDirectory = attestationStorageDirectory
+        self.enableDesktop = enableDesktop
+        self.desktopTunnelPort = desktopTunnelPort
+        self.vmBaseImagePath = vmBaseImagePath
+        self.vmHardwareModelPath = vmHardwareModelPath
+        self.vmAuxStoragePath = vmAuxStoragePath
     }
 
     var description: String {
-        "WorkerDaemonConfig(backendURL: \(backendURL.absoluteString), apiToken: <redacted>, accessPolicy: \(accessPolicy.rawValue), egressPolicy: \(egressPolicy.rawValue), driver: \(driver.rawValue), sandbox: \(sandbox), leaseRoot: \(leaseRoot), maxSlots: \(maxSlots))"
+        "WorkerDaemonConfig(backendURL: \(backendURL.absoluteString), apiToken: <redacted>, accessPolicy: \(accessPolicy.rawValue), egressPolicy: \(egressPolicy.rawValue), driver: \(driver.rawValue), sandbox: \(sandbox), enableDesktop: \(enableDesktop), leaseRoot: \(leaseRoot), maxSlots: \(maxSlots))"
     }
 
     var debugDescription: String { description }
@@ -638,6 +690,72 @@ private struct LifecycleVMJobPayload: Decodable {
     var leaseId: String?
 }
 
+private struct DesktopScreenshotJobPayload: Decodable {
+    var leaseId: String?
+    var format: String?
+    var maxBytes: Int?
+}
+
+/// Shared handler for `owner_only` interactive desktop jobs across both executors.
+private enum WorkerDesktopJobRouter {
+    static func handle(
+        job: MacComputeJobView,
+        accessPolicy: WorkerAccessPolicy,
+        desktopController: OwnerDesktopController?
+    ) async -> WorkerJobOutcome {
+        guard accessPolicy == .ownerOnly else {
+            return .failed(
+                OwnerDesktopError.forbiddenInPublicPool(
+                    "Job kind '\(job.kind)' is unconditionally forbidden in public_pool"
+                ).localizedDescription
+            )
+        }
+        guard let controller = desktopController else {
+            return .failed(
+                OwnerDesktopError.desktopDisabled(
+                    "Job kind '\(job.kind)' requires --enable-desktop in owner_only mode"
+                ).localizedDescription
+            )
+        }
+        do {
+            switch job.kind {
+            case "desktop_status":
+                let status = await controller.status()
+                return .completed(try OwnerDesktopController.encodeJSONValue(status))
+
+            case "desktop_screenshot":
+                let payload = try job.payload?.decodePayload(DesktopScreenshotJobPayload.self)
+                let shot = try await controller.captureScreenshot(
+                    format: payload?.format ?? "png",
+                    maxBytes: payload?.maxBytes ?? NativeMacOSDesktopBackend.defaultMaxScreenshotBytes
+                )
+                return .completed(try OwnerDesktopController.encodeJSONValue(shot))
+
+            case "desktop_input":
+                guard let raw = job.payload else {
+                    throw WorkerDaemonError.invalidJobPayload("desktop_input requires payload")
+                }
+                let req = try raw.decodePayload(OwnerDesktopInputRequest.self)
+                let result = try await controller.performInput(req)
+                return .completed(try OwnerDesktopController.encodeJSONValue(result))
+
+            case "open_app":
+                guard let raw = job.payload else {
+                    throw WorkerDaemonError.invalidJobPayload("open_app requires payload")
+                }
+                let req = try raw.decodePayload(OwnerDesktopOpenAppRequest.self)
+                let result = try await controller.openApplication(req)
+                return .completed(try OwnerDesktopController.encodeJSONValue(result))
+
+            default:
+                return .failed("Unsupported desktop job kind '\(job.kind)'")
+            }
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+}
+
 /// Real-process per-lease workspace executor with strict path-traversal / symlink jail
 /// and per-`exec` macOS `/usr/bin/sandbox-exec` Seatbelt confinement.
 ///
@@ -656,6 +774,8 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     let canonicalLeaseRootPath: String
     let maxSlots: Int
     let enforceSeatbeltOnExec: Bool
+    let accessPolicy: WorkerAccessPolicy
+    let desktopController: OwnerDesktopController?
 
     private var activeLeases: Set<String> = []
     private var createdLeases: Set<String> = []
@@ -663,8 +783,15 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     init(
         leaseRoot: String,
         maxSlots: Int = 2,
-        enforceSeatbeltOnExec: Bool = true
+        enforceSeatbeltOnExec: Bool = true,
+        accessPolicy: WorkerAccessPolicy = .ownerOnly,
+        desktopController: OwnerDesktopController? = nil
     ) throws {
+        if accessPolicy == .publicPool, desktopController != nil {
+            throw OwnerDesktopError.forbiddenInPublicPool(
+                "SandboxedWorkspaceExecutor cannot attach OwnerDesktopController in public_pool"
+            )
+        }
         let trimmed = leaseRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.hasPrefix("/") else {
             throw WorkerDaemonError.driverError("leaseRoot must be an absolute path")
@@ -685,6 +812,8 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         self.canonicalLeaseRootPath = canonical
         self.maxSlots = max(1, maxSlots)
         self.enforceSeatbeltOnExec = enforceSeatbeltOnExec
+        self.accessPolicy = accessPolicy
+        self.desktopController = desktopController
     }
 
     var activeLeaseCount: Int {
@@ -706,6 +835,12 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
                 return try handleStopOrDeleteVM(job, wipeWorkspace: false)
             case "delete_vm":
                 return try handleStopOrDeleteVM(job, wipeWorkspace: true)
+            case "desktop_status", "desktop_screenshot", "desktop_input", "open_app":
+                return await WorkerDesktopJobRouter.handle(
+                    job: job,
+                    accessPolicy: accessPolicy,
+                    desktopController: desktopController
+                )
             default:
                 return .failed("Unsupported job kind '\(job.kind)'")
             }
@@ -1221,12 +1356,16 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         }
 
         process.currentDirectoryURL = URL(fileURLWithPath: cwdPath, isDirectory: true)
+        let clangCacheDir = (dirs.tmp as NSString).appendingPathComponent("clang-cache")
+        let swiftpmCacheDir = (dirs.tmp as NSString).appendingPathComponent("swiftpm-cache")
         process.environment = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": dirs.base,
             "TMPDIR": dirs.tmp,
             "PWD": cwdPath,
-            "LC_ALL": "C"
+            "LC_ALL": "C",
+            "CLANG_MODULE_CACHE_PATH": clangCacheDir,
+            "SWIFTPM_MODULECACHE_OVERRIDE": swiftpmCacheDir
         ]
 
         let stdoutPipe = Pipe()
@@ -1505,7 +1644,8 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         let staticMetadata = [
             "/", "/private", "/private/var", "/var", "/private/tmp", "/tmp",
             "/System", "/System/Cryptexes", "/System/Volumes", "/System/Volumes/Preboot",
-            "/System/Volumes/Preboot/Cryptexes", "/usr", "/Library"
+            "/System/Volumes/Preboot/Cryptexes", "/usr", "/Library",
+            "/Applications", "/private/etc", "/private/var/db", "/private/var/select"
         ]
         let staticSet = Set(staticMetadata)
 
@@ -1517,11 +1657,23 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             "(allow signal (target self))",
             "(allow sysctl-read)",
             "(allow process-info-pidinfo (target self))",
+            "(allow process-info-setcontrol (target self))",
+            "(allow mach-lookup",
+            "    (global-name \"com.apple.system.logger\")",
+            "    (global-name \"com.apple.system.notification_center\")",
+            "    (global-name \"com.apple.CoreServices.coreservicesd\")",
+            "    (global-name \"com.apple.SecurityServer\")",
+            "    (global-name \"com.apple.lsd.mapdb\")",
+            "    (global-name \"com.apple.system.opendirectoryd.libinfo\")",
+            ")",
+            "(allow ipc-posix-shm-read-data)",
             "(allow process-exec",
             "    (subpath \"/bin\")",
             "    (subpath \"/usr/bin\")",
             "    (subpath \"/usr/libexec\")",
             "    (subpath \"/System/Library\")",
+            "    (subpath \"/Applications/Xcode.app\")",
+            "    (subpath \"/Library/Developer\")",
             "    (literal \"\(canonExec)\")",
             "    (subpath \"\(canonLease)\")",
             ")",
@@ -1546,14 +1698,21 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             (subpath "/usr/bin")
             (subpath "/usr/libexec")
             (subpath "/Library/Apple")
+            (subpath "/Library/Developer")
+            (subpath "/Applications/Xcode.app")
             (subpath "/private/var/db/timezone")
+            (subpath "/private/var/select")
             (literal "/dev/null")
             (literal "/dev/zero")
             (literal "/dev/random")
             (literal "/dev/urandom")
             (literal "/dev/dtracehelper")
             (literal "/private/etc/localtime")
+            (literal "/private/etc/paths")
+            (subpath "/private/etc/paths.d")
             (literal "/private/var/select/sh")
+            (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
+            (subpath "/Library/Preferences/Logging")
             (literal "\(canonExec)")
         )
         (allow file-map-executable
@@ -1562,10 +1721,13 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             (subpath "/System/Volumes/Preboot/Cryptexes")
             (subpath "/usr/lib")
             (subpath "/Library/Apple")
+            (subpath "/Library/Developer")
+            (subpath "/Applications/Xcode.app")
             (subpath "/bin")
             (subpath "/usr/bin")
             (subpath "/usr/libexec")
             (literal "\(canonExec)")
+            (subpath "\(canonLease)")
         )
         (allow file-read* file-write*
             (subpath "\(canonLease)")
@@ -1588,11 +1750,16 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
 
 /// Virtualization.framework driver bridge for `mac-runner worker --driver virtualization`.
 /// Enforces strict userspace networking and fail-closed admission if no macOS base image is configured.
+/// Supports explicit opt-in `owner_only` Interactive Desktop mode (`ownerInteractiveDesktop`) with
+/// display + USB keyboard + pointer/trackpad HID while keeping `public_pool` 100% blind Tier 2 Confidential.
 actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     private let vmManager: MacOSVMManager
     private let baseImagePath: String?
     private let hardwareModelPath: String?
     private let auxiliaryStoragePath: String?
+    let accessPolicy: WorkerAccessPolicy
+    let enableInteractiveDesktop: Bool
+    private let desktopController: OwnerDesktopController?
     private var leaseToVMID: [String: UUID] = [:]
 
     init(
@@ -1600,16 +1767,39 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         baseImagePath: String? = nil,
         hardwareModelPath: String? = nil,
         auxiliaryStoragePath: String? = nil,
-        vmManager: MacOSVMManager? = nil
-    ) {
+        vmManager: MacOSVMManager? = nil,
+        accessPolicy: WorkerAccessPolicy = .ownerOnly,
+        enableInteractiveDesktop: Bool = false,
+        desktopController: OwnerDesktopController? = nil
+    ) throws {
+        if accessPolicy == .publicPool && (enableInteractiveDesktop || desktopController != nil) {
+            throw OwnerDesktopError.forbiddenInPublicPool(
+                "VirtualizationWorkerExecutor cannot enable interactive desktop in public_pool"
+            )
+        }
         self.vmManager = vmManager ?? MacOSVMManager(maxConcurrentVMs: maxSlots)
         self.baseImagePath = baseImagePath
         self.hardwareModelPath = hardwareModelPath
         self.auxiliaryStoragePath = auxiliaryStoragePath
+        self.accessPolicy = accessPolicy
+        self.enableInteractiveDesktop = enableInteractiveDesktop
+        self.desktopController = desktopController
     }
 
     var activeLeaseCount: Int {
         leaseToVMID.count
+    }
+
+    /// Selects the fail-closed `VMSecurityPolicy` for a newly provisioned VM:
+    /// - `public_pool`: ALWAYS `.tier2Confidential` (zero display/HID/framebuffer).
+    /// - `owner_only` + `enableInteractiveDesktop`: `.ownerInteractiveDesktop` (display + USB keyboard + pointer/trackpad).
+    /// - `owner_only` without `--enable-desktop`: `.tier2Confidential`.
+    nonisolated func resolvedVMSecurityPolicy() throws -> VMSecurityPolicy {
+        let policy: VMSecurityPolicy = (accessPolicy == .ownerOnly && enableInteractiveDesktop)
+            ? .ownerInteractiveDesktop
+            : .tier2Confidential
+        try policy.validate(forAccessPolicy: accessPolicy)
+        return policy
     }
 
     func execute(job: MacComputeJobView) async -> WorkerJobOutcome {
@@ -1628,20 +1818,25 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 }
                 let vcpus = max(MacOSVMConstants.minimumVCPUs, payload?.vcpu ?? MacOSVMConstants.defaultVCPUs)
                 let memBytes = UInt64(max(2, payload?.memoryGib ?? 4)) * 1_073_741_824
+                let securityPolicy = try resolvedVMSecurityPolicy()
                 let profile = VMProfile(
                     name: "lease-\(leaseId.prefix(16))",
                     baseImagePath: baseImagePath,
                     auxiliaryStorageTemplatePath: auxiliaryStoragePath,
                     hardwareModelPath: hardwareModelPath,
                     quota: VMQuota(vcpus: vcpus, memoryBytes: memBytes, diskBytes: HostGuardrailPolicy.defaultMaxDiskBytesPerVM),
-                    securityPolicy: .tier2Confidential
+                    securityPolicy: securityPolicy
                 )
                 let created = try await vmManager.createVM(profile: profile, leaseID: UUID(uuidString: leaseId))
                 _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
                 leaseToVMID[leaseId] = created.id
+                let plan = VMDeviceLockdownPlan.plan(for: profile)
                 return .completed(.object([
                     "leaseId": .string(leaseId),
-                    "started": .bool(true)
+                    "started": .bool(true),
+                    "interactiveDesktop": .bool(plan.isOwnerInteractiveDesktopReady),
+                    "displayAttached": .bool(plan.attachesGraphicsFramebuffer),
+                    "hidAttached": .bool(plan.attachesHIDInput)
                 ]))
             } catch {
                 return .failed(error.localizedDescription)
@@ -1658,6 +1853,13 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             } catch {
                 return .failed(error.localizedDescription)
             }
+
+        case "desktop_status", "desktop_screenshot", "desktop_input", "open_app":
+            return await WorkerDesktopJobRouter.handle(
+                job: job,
+                accessPolicy: accessPolicy,
+                desktopController: desktopController
+            )
 
         case "exec", "write_file", "read_file":
             return .failed(
@@ -1701,6 +1903,7 @@ actor WorkerDaemon {
     private let backend: MacComputeBackendClient
     private let attestationService: HardwareAttestationService
     private let executor: any WorkerJobExecuting
+    private let desktopController: OwnerDesktopController?
     private let relayTLSTrustAnchors: [SecCertificate]?
     private let logger: @Sendable (String) -> Void
 
@@ -1725,6 +1928,7 @@ actor WorkerDaemon {
     init(
         config: WorkerDaemonConfig,
         executor: (any WorkerJobExecuting)? = nil,
+        desktopController: OwnerDesktopController? = nil,
         attestationService: HardwareAttestationService? = nil,
         logger: @escaping @Sendable (String) -> Void = { line in
             if let data = (line + "\n").data(using: .utf8) {
@@ -1735,6 +1939,16 @@ actor WorkerDaemon {
         try config.egressPolicy.validateForCurrentRuntime()
         guard !config.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw WorkerDaemonError.missingAPIToken
+        }
+        if config.enableDesktop && config.accessPolicy != .ownerOnly {
+            throw OwnerDesktopError.forbiddenInPublicPool(
+                "WorkerDaemon cannot start with enableDesktop == true under access_policy='\(config.accessPolicy.rawValue)'"
+            )
+        }
+        if config.accessPolicy == .publicPool && desktopController != nil {
+            throw OwnerDesktopError.forbiddenInPublicPool(
+                "WorkerDaemon cannot attach OwnerDesktopController under public_pool"
+            )
         }
 
         self.config = config
@@ -1757,6 +1971,25 @@ actor WorkerDaemon {
             self.relayTLSTrustAnchors = nil
         }
 
+        let resolvedDesktopController: OwnerDesktopController?
+        if let desktopController {
+            resolvedDesktopController = desktopController
+        } else if config.enableDesktop {
+            let desktopConfig = OwnerDesktopConfig(
+                accessPolicy: config.accessPolicy,
+                enabled: true,
+                bindHost: OwnerDesktopConfig.loopbackHost,
+                tunnelPort: config.desktopTunnelPort
+            )
+            resolvedDesktopController = try OwnerDesktopController(
+                config: desktopConfig,
+                vmBaseImageConfigured: config.vmBaseImagePath != nil
+            )
+        } else {
+            resolvedDesktopController = nil
+        }
+        self.desktopController = resolvedDesktopController
+
         if let executor {
             self.executor = executor
         } else {
@@ -1765,10 +1998,20 @@ actor WorkerDaemon {
                 self.executor = try SandboxedWorkspaceExecutor(
                     leaseRoot: config.leaseRoot,
                     maxSlots: config.maxSlots,
-                    enforceSeatbeltOnExec: true
+                    enforceSeatbeltOnExec: true,
+                    accessPolicy: config.accessPolicy,
+                    desktopController: resolvedDesktopController
                 )
             case .virtualization:
-                self.executor = VirtualizationWorkerExecutor(maxSlots: config.maxSlots)
+                self.executor = try VirtualizationWorkerExecutor(
+                    maxSlots: config.maxSlots,
+                    baseImagePath: config.vmBaseImagePath,
+                    hardwareModelPath: config.vmHardwareModelPath,
+                    auxiliaryStoragePath: config.vmAuxStoragePath,
+                    accessPolicy: config.accessPolicy,
+                    enableInteractiveDesktop: config.enableDesktop,
+                    desktopController: resolvedDesktopController
+                )
             }
         }
 
@@ -1853,6 +2096,21 @@ actor WorkerDaemon {
             throw error
         }
 
+        // 4b. If explicit opt-in `owner_only` Interactive Desktop is enabled, start the
+        // authenticated loopback-only (127.0.0.1) desktop tunnel after relay authentication.
+        var desktopTunnelPort: UInt16?
+        if config.enableDesktop, let desktopController {
+            await desktopController.setRelayAuthenticated(bridge?.isRelayConfiguredAndConnected == true)
+            do {
+                let boundPort = try await desktopController.startLoopbackTunnel(authToken: config.apiToken)
+                desktopTunnelPort = boundPort
+                logger("[mac-runner worker] owner_only interactive desktop tunnel bound to 127.0.0.1:\(boundPort) (authenticated, loopback-only)")
+            } catch {
+                await teardownTransport()
+                throw error
+            }
+        }
+
         let effectiveAccessPolicy = enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue
         let effectiveEgressPolicy = enrollResp.node.egressPolicy ?? config.egressPolicy.rawValue
         let ready = WorkerReadyStatus(
@@ -1862,6 +2120,8 @@ actor WorkerDaemon {
             relayConnected: bridge?.isRelayConfiguredAndConnected == true,
             relayEgressIp: relayEgressIp,
             sandboxed: WorkerSandbox.isCurrentProcessSandboxed(),
+            desktopEnabled: config.enableDesktop && config.accessPolicy == .ownerOnly,
+            desktopTunnelPort: desktopTunnelPort,
             pid: getpid()
         )
         self.readyStatus = ready
@@ -2182,6 +2442,10 @@ actor WorkerDaemon {
         if let activeRelay = relayClient {
             activeRelay.disconnect()
             relayClient = nil
+        }
+        if let desktopController {
+            await desktopController.setRelayAuthenticated(false)
+            await desktopController.stopLoopbackTunnel()
         }
     }
 

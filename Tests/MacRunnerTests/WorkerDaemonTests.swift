@@ -851,6 +851,115 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: leaseDir))
     }
 
+    func testWorkerDaemonOwnerOnlyDesktopLifecycleEnrollsStartsLoopbackTunnelAndExecutesDesktopJobs() async throws {
+        let apiToken = "ditto_owner_desktop_e2e_token_123456"
+        let relayJWT = "eyJhbGciOiJIUzI1NiJ9.desktop-e2e.sig"
+        let leaseId = "lease-desktop-e2e-1"
+
+        let relayServer = try MockLoopbackRelayServer(mode: .accept(
+            expectedToken: relayJWT,
+            nodeId: "node-desktop-e2e",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 600,
+            egressIp: "54.22.33.44",
+            forwardedFrames: 0,
+            droppedFrames: 0
+        ))
+        defer { relayServer.stop() }
+
+        let jobs: [MacComputeJobView] = [
+            makeJob(
+                id: "job-d-status",
+                leaseId: leaseId,
+                nodeId: "node-desktop-e2e",
+                kind: "desktop_status",
+                payload: .object([:])
+            ),
+            makeJob(
+                id: "job-d-input",
+                leaseId: leaseId,
+                nodeId: "node-desktop-e2e",
+                kind: "desktop_input",
+                payload: .object(["action": .string("move"), "x": .double(120), "y": .double(180), "dryRun": .bool(true)])
+            ),
+            makeJob(
+                id: "job-d-app",
+                leaseId: leaseId,
+                nodeId: "node-desktop-e2e",
+                kind: "open_app",
+                payload: .object(["app": .string("Safari"), "url": .string("https://example.com"), "dryRun": .bool(true)])
+            )
+        ]
+
+        let backendServer = try MockLoopbackBackendServer(
+            expectedToken: apiToken,
+            assignedNodeId: "node-desktop-e2e",
+            relayEndpoint: relayServer.tlsURL,
+            relaySessionToken: relayJWT,
+            queuedJobs: jobs
+        )
+        defer { backendServer.stop() }
+
+        let leaseRoot = tempDir.appendingPathComponent("desktop-e2e-leases", isDirectory: true)
+        let readyFile = tempDir.appendingPathComponent("desktop-e2e-ready.json")
+        let config = WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendServer.port)")!,
+            apiToken: apiToken,
+            accessPolicy: .ownerOnly,
+            egressPolicy: .dittoRelay,
+            driver: .sandboxedWorkspace,
+            leaseRoot: leaseRoot.path,
+            pollIntervalMs: 30,
+            heartbeatIntervalSec: 30,
+            maxSlots: 2,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true,
+            readyFilePath: readyFile.path,
+            relayTLSCACertPath: relayServer.caCertPath,
+            enableDesktop: true,
+            desktopTunnelPort: 0
+        )
+
+        let daemon = try WorkerDaemon(config: config, logger: { _ in })
+        let runTask = Task { try await daemon.run() }
+
+        let deadline = Date().addingTimeInterval(10.0)
+        while backendServer.completedJobs.count < jobs.count && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // Verify ready file published desktopEnabled=true + loopback tunnel port while daemon is running
+        let readyData = try Data(contentsOf: readyFile)
+        let ready = try JSONDecoder().decode(WorkerReadyStatus.self, from: readyData)
+        XCTAssertTrue(ready.desktopEnabled)
+        let tunnelPort = try XCTUnwrap(ready.desktopTunnelPort)
+        XCTAssertGreaterThan(tunnelPort, 0)
+
+        // Verify authenticated loopback tunnel responds while worker is active and rejects unauthenticated requests
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let tunnelURL = URL(string: "http://127.0.0.1:\(tunnelPort)/v1/desktop/status")!
+        let (_, unauthResp) = try await session.data(from: tunnelURL)
+        XCTAssertEqual((unauthResp as? HTTPURLResponse)?.statusCode, 401)
+
+        var authReq = URLRequest(url: tunnelURL)
+        authReq.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
+        let (tunnelBody, okResp) = try await session.data(for: authReq)
+        XCTAssertEqual((okResp as? HTTPURLResponse)?.statusCode, 200)
+        let desktopStatus = try JSONDecoder().decode(OwnerDesktopStatus.self, from: tunnelBody)
+        XCTAssertTrue(desktopStatus.enabled)
+        XCTAssertTrue(desktopStatus.relayAuthenticated)
+        XCTAssertEqual(desktopStatus.bindHost, "127.0.0.1")
+
+        await daemon.requestStop()
+        _ = try await runTask.value
+
+        XCTAssertEqual(backendServer.completedJobs.count, jobs.count)
+        for record in backendServer.completedJobs {
+            XCTAssertEqual(record.request.status, "completed", "Job \(record.jobId) failed: \(record.request.error ?? "")")
+        }
+        XCTAssertEqual(backendServer.drainRequests.count, 1)
+    }
+
     // MARK: - 5. HTTP 429 / 5xx Retry & Poll Backoff + Live SIGTERM Subprocess Drain
 
     func testCompleteJobRetriesOnHTTP429AndTransient5xx() async throws {
@@ -1299,7 +1408,7 @@ final class WorkerDaemonTests: XCTestCase {
             hostPhysicalCPUs: 12,
             hostMemoryBytes: 32 * 1_073_741_824
         )
-        let executor = VirtualizationWorkerExecutor(
+        let executor = try VirtualizationWorkerExecutor(
             maxSlots: 2,
             baseImagePath: baseImg.path,
             vmManager: vmManager
