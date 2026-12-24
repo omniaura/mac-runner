@@ -888,6 +888,9 @@ struct WorkerCommand: Equatable {
             }
         }
 
+        if accessPolicy == .publicPool, driver != .virtualization {
+            return .failure(.message(WorkerDaemon.publicPoolDriverMessage))
+        }
         if accessPolicy == .publicPool, sandboxProfilePath != nil {
             return .failure(.message("--sandbox-profile is not supported with --access-policy public_pool"))
         }

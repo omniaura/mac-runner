@@ -575,6 +575,9 @@ enum CLIHandler {
             print("  Global isolation: disabled")
         case .dedicatedUser(let username):
             print("  Global isolation: user (\(username))")
+            if UserIsolationService.shared.hasLegacyRootSudoersRules() {
+                print("  Warning: \(UserIsolationService.legacySudoersWarning)")
+            }
         case .container:
             print("  Global isolation: container")
         }
@@ -1738,11 +1741,14 @@ enum CLIHandler {
 
         if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
             do {
-                try FileManager.default.createDirectory(
-                    atPath: command.leaseRoot,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
+                let attestationDir = WorkerDaemon.defaultAttestationDirectory(leaseRoot: command.leaseRoot).path
+                for directory in [command.leaseRoot, attestationDir] {
+                    try FileManager.default.createDirectory(
+                        atPath: directory,
+                        withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: 0o700]
+                    )
+                }
                 let profilePath: String
                 var tempProfileURL: URL?
                 if let explicitPath = command.sandboxProfilePath {
@@ -1755,12 +1761,8 @@ enum CLIHandler {
                 } else {
                     let config = command.makeSandboxConfig(workerBinaryPath: CommandLine.arguments.first)
                     var profile = try WorkerSandbox.generateSeatbeltProfile(config: config)
-                    if let readyPath = command.readyFilePath {
-                        try WorkerSandbox.validateSandboxPath(readyPath, label: "readyFilePath", forbidUserHomes: true)
-                        let canonReady = WorkerSandbox.canonicalPath(readyPath)
-                        let canonReadyDir = (canonReady as NSString).deletingLastPathComponent
-                        profile += "\n;; Explicit --ready-file output target\n"
-                        profile += "(allow file-read* file-write* (literal \"\(canonReady)\") (subpath \"\(canonReadyDir)\"))\n"
+                    if let readyFile = command.readyFilePath {
+                        profile += try WorkerSandbox.readyFileRule(for: readyFile)
                     }
                     if let caCertPath = command.relayTLSCACertPath {
                         try WorkerSandbox.validateSandboxPath(caCertPath, label: "relayTLSCACertPath", forbidUserHomes: true)

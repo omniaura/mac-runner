@@ -176,6 +176,25 @@ enum ComputeLeaseStatus: String, Codable, Sendable, Equatable {
     case completed
     case terminated
     case rejected
+
+    /// Terminal leases are final: their status is never rewritten or signed as a different outcome.
+    var isTerminal: Bool {
+        switch self {
+        case .active, .draining: return false
+        case .completed, .terminated, .rejected: return true
+        }
+    }
+}
+
+enum LeaseError: LocalizedError, Equatable {
+    case alreadyFinal(leaseID: UUID, status: ComputeLeaseStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyFinal(let leaseID, let status):
+            return "Lease \(leaseID.uuidString) is already \(status.rawValue) and cannot change."
+        }
+    }
 }
 
 /// Active or completed lease record tracked by `LeaseManager`.
@@ -358,6 +377,8 @@ actor LeaseManager {
     /// Rejected leases whose VM teardown failed and must be retried automatically by enforcement.
     private var pendingCleanupVMIDs: [UUID: UUID] = [:]
     private var lastProtectionSnapshot: HostProtectionSnapshot
+    /// Set only by `setManuallyPaused(_:)`, so no snapshot can lift an explicit pause.
+    private var isExplicitlyPaused = false
     private var operatingMode: NodeOperatingMode
     private var securityTier: SecurityTier
     private var expectedTeamID: String?
@@ -403,7 +424,14 @@ actor LeaseManager {
     // MARK: - Host Protection & Admission
 
     func updateProtectionSnapshot(_ snapshot: HostProtectionSnapshot) {
-        lastProtectionSnapshot = snapshot
+        lastProtectionSnapshot = applyingExplicitPause(to: snapshot)
+    }
+
+    private func applyingExplicitPause(to snapshot: HostProtectionSnapshot) -> HostProtectionSnapshot {
+        guard isExplicitlyPaused else { return snapshot }
+        var paused = snapshot
+        paused.isManuallyPaused = true
+        return paused
     }
 
     func updateGuardrails(_ policy: HostGuardrailPolicy) {
@@ -416,6 +444,7 @@ actor LeaseManager {
     }
 
     func setManuallyPaused(_ paused: Bool) {
+        isExplicitlyPaused = paused
         lastProtectionSnapshot.isManuallyPaused = paused
     }
 
@@ -449,7 +478,7 @@ actor LeaseManager {
         for request: ComputeLeaseRequest,
         protection: HostProtectionSnapshot? = nil
     ) async -> LeaseAdmissionDecision {
-        let snapshot = protection ?? lastProtectionSnapshot
+        let snapshot = applyingExplicitPause(to: protection ?? lastProtectionSnapshot)
         var reasons = snapshot.activeProtectionReasons()
 
         let rawOccupancy = await vmManager.activeSlotOccupancy()
@@ -542,13 +571,17 @@ actor LeaseManager {
 
         var receipts: [LeaseReceipt] = []
         for id in liveIDs {
-            let (_, receipt) = try await terminateLease(
-                leaseID: id,
-                reason: LeaseRejectionReason.antiTamperDebuggerDetected.rawValue,
-                completedNormally: false,
-                at: timestamp
-            )
-            receipts.append(receipt)
+            do {
+                let (_, receipt) = try await terminateLease(
+                    leaseID: id,
+                    reason: LeaseRejectionReason.antiTamperDebuggerDetected.rawValue,
+                    completedNormally: false,
+                    at: timestamp
+                )
+                receipts.append(receipt)
+            } catch LeaseError.alreadyFinal {
+                continue
+            }
         }
         return receipts
     }
@@ -563,7 +596,7 @@ actor LeaseManager {
         _ request: ComputeLeaseRequest,
         protection: HostProtectionSnapshot? = nil
     ) async throws -> (lease: ComputeLease, receipt: LeaseReceipt) {
-        let snapshot = protection ?? lastProtectionSnapshot
+        let snapshot = applyingExplicitPause(to: protection ?? lastProtectionSnapshot)
         lastProtectionSnapshot = snapshot
 
         // Idempotency / duplicate lease guard: never overwrite an existing lease record.
@@ -776,9 +809,10 @@ actor LeaseManager {
     /// - When disk pressure is present, invokes `diskCleanupHandler` if configured.
     @discardableResult
     func enforceHostProtections(
-        _ snapshot: HostProtectionSnapshot,
+        _ requestedSnapshot: HostProtectionSnapshot,
         terminateDrainingImmediately: Bool = false
     ) async throws -> [LeaseReceipt] {
+        let snapshot = applyingExplicitPause(to: requestedSnapshot)
         lastProtectionSnapshot = snapshot
 
         // Always retry any cleanup-pending VMs from prior failed teardowns.
@@ -839,8 +873,9 @@ actor LeaseManager {
             }
             .map(\.leaseID)
 
+        var deferredTeardownError: Error?
         for id in targetIDs {
-            guard var lease = leases[id] else { continue }
+            guard var lease = leases[id], !lease.status.isTerminal else { continue }
             lease.status = .draining
             if lease.drainedAt == nil {
                 lease.drainedAt = snapshot.now
@@ -849,20 +884,29 @@ actor LeaseManager {
             leases[id] = lease
 
             if terminateDrainingImmediately {
-                let (_, receipt) = try await terminateLease(
-                    leaseID: id,
-                    reason: reasonText,
-                    completedNormally: false,
-                    at: snapshot.now
-                )
-                receipts.append(receipt)
+                do {
+                    let (_, receipt) = try await terminateLease(
+                        leaseID: id,
+                        reason: reasonText,
+                        completedNormally: false,
+                        at: snapshot.now
+                    )
+                    receipts.append(receipt)
+                } catch LeaseError.alreadyFinal {
+                    // Another call finished this lease while its VM was being destroyed.
+                    continue
+                } catch {
+                    // Keep going: one failed teardown must not leave the other leases running. This
+                    // one stays `.draining`, so the next enforcement pass retries it.
+                    deferredTeardownError = deferredTeardownError ?? error
+                }
             } else {
                 receipts.append(try signReceipt(for: lease, issuedAt: snapshot.now))
             }
         }
 
-        if let deferredQuotaError {
-            throw deferredQuotaError
+        if let error = deferredQuotaError ?? deferredTeardownError {
+            throw error
         }
         return receipts
     }
@@ -896,11 +940,13 @@ actor LeaseManager {
                         at: timestamp
                     )
                     evictedReceipts.append(receipt)
+                } catch LeaseError.alreadyFinal {
+                    continue
                 } catch {
                     // Record teardown retry and surface the over-quota failure to callers
                     // without aborting quota/host-protection enforcement for remaining leases.
                     pendingCleanupVMIDs[lease.leaseID] = vmID
-                    if var failedLease = leases[lease.leaseID] {
+                    if var failedLease = leases[lease.leaseID], !failedLease.status.isTerminal {
                         failedLease.status = .draining
                         if failedLease.drainedAt == nil {
                             failedLease.drainedAt = timestamp
@@ -928,24 +974,25 @@ actor LeaseManager {
 
     /// Completes or terminates a lease, tearing down and wiping its ephemeral VM.
     /// Propagates VM teardown failures before recording terminal status so failed
-    /// teardowns remain retryable.
+    /// teardowns remain retryable. Throws for a lease that already reached a terminal status.
     func terminateLease(
         leaseID: UUID,
         reason: String? = nil,
         completedNormally: Bool = true,
         at timestamp: Date = Date()
     ) async throws -> (lease: ComputeLease, receipt: LeaseReceipt) {
-        guard var lease = leases[leaseID] else {
-            throw MacOSVMError.vmNotFound(leaseID.uuidString)
-        }
+        let current = try liveLease(leaseID)
 
-        if let vmID = lease.vmID {
+        if let vmID = current.vmID {
             do {
                 try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: !completedNormally)
             } catch MacOSVMError.vmNotFound {
                 // Already destroyed; safe to finalize lease.
             }
         }
+
+        // The actor was suspended: another caller may have finalized this lease meanwhile.
+        var lease = try liveLease(leaseID)
 
         pendingCleanupVMIDs.removeValue(forKey: leaseID)
         lease.status = completedNormally ? .completed : .terminated
@@ -957,6 +1004,16 @@ actor LeaseManager {
 
         let receipt = try signReceipt(for: lease, issuedAt: timestamp)
         return (lease, receipt)
+    }
+
+    private func liveLease(_ leaseID: UUID) throws -> ComputeLease {
+        guard let lease = leases[leaseID] else {
+            throw MacOSVMError.vmNotFound(leaseID.uuidString)
+        }
+        guard !lease.status.isTerminal else {
+            throw LeaseError.alreadyFinal(leaseID: leaseID, status: lease.status)
+        }
+        return lease
     }
 
     func activeLeases() -> [ComputeLease] {
@@ -1011,8 +1068,8 @@ actor LeaseManager {
 
     /// Builds a transport-agnostic `ComputeNodeStatus` snapshot ready for JSON serialization.
     func nodeStatus(protection: HostProtectionSnapshot? = nil) async throws -> ComputeNodeStatus {
-        let snapshot = protection ?? lastProtectionSnapshot
         let slots = await vmManager.slotSummary()
+        let snapshot = applyingExplicitPause(to: protection ?? lastProtectionSnapshot)
         var blocked = snapshot.activeProtectionReasons()
         if slots.availableSlots <= 0 {
             blocked.append(.noAvailableVMSlots)

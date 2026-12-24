@@ -762,7 +762,8 @@ private enum WorkerDesktopJobRouter {
 /// Each lease is confined to `<leaseRoot>/<leaseId>/work` (0700). Every `read_file` and
 /// `write_file` validates canonical paths + `O_NOFOLLOW` so symlinks or `..` segments can
 /// never escape the lease directory, and every `exec` runs with a scrubbed environment
-/// under real `/usr/bin/sandbox-exec` (or the worker's inherited Seatbelt sandbox if already confined).
+/// under real `/usr/bin/sandbox-exec`. Seatbelt cannot nest, so `exec` is refused when the worker
+/// itself is already sandboxed: the inherited profile would expose every lease.
 actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     static let defaultMaxReadBytes = 4 * 1024 * 1024
     static let hardMaxReadBytes = 6 * 1024 * 1024
@@ -773,19 +774,26 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     let leaseRootPath: String
     let canonicalLeaseRootPath: String
     let maxSlots: Int
+    /// Always true in the shipped worker. Tests that do not exercise isolation may turn it off.
     let enforceSeatbeltOnExec: Bool
     let accessPolicy: WorkerAccessPolicy
     let desktopController: OwnerDesktopController?
 
     private var activeLeases: Set<String> = []
     private var createdLeases: Set<String> = []
+    private let isWorkerSandboxed: @Sendable () -> Bool
+    private let tenantCleanupTimeout: TimeInterval
+    /// Execs whose processes could not all be killed. No new exec starts until they are gone.
+    private var uncleanedExecs: [TenantProcessMarker] = []
 
     init(
         leaseRoot: String,
         maxSlots: Int = 2,
         enforceSeatbeltOnExec: Bool = true,
         accessPolicy: WorkerAccessPolicy = .ownerOnly,
-        desktopController: OwnerDesktopController? = nil
+        desktopController: OwnerDesktopController? = nil,
+        isWorkerSandboxed: @escaping @Sendable () -> Bool = { WorkerSandbox.isCurrentProcessSandboxed() },
+        tenantCleanupTimeout: TimeInterval = 5
     ) throws {
         if accessPolicy == .publicPool, desktopController != nil {
             throw OwnerDesktopError.forbiddenInPublicPool(
@@ -814,6 +822,8 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         self.enforceSeatbeltOnExec = enforceSeatbeltOnExec
         self.accessPolicy = accessPolicy
         self.desktopController = desktopController
+        self.isWorkerSandboxed = isWorkerSandboxed
+        self.tenantCleanupTimeout = tenantCleanupTimeout
     }
 
     var activeLeaseCount: Int {
@@ -870,10 +880,20 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
               !trimmed.contains("/"),
               !trimmed.contains("\\"),
               !trimmed.contains("\0"),
-              trimmed.range(of: #"^[A-Za-z0-9._-]{1,128}$"#, options: .regularExpression) != nil else {
+              trimmed.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#, options: .regularExpression) != nil else {
             throw WorkerDaemonError.invalidLeaseID(leaseId)
         }
         return trimmed
+    }
+
+    /// The lease a job acts on is always the one it was issued for. A payload may repeat that ID
+    /// but can never select a different lease.
+    static func leaseID(for job: MacComputeJobView, payloadLeaseID: String?) throws -> String {
+        let leaseId = try validateLeaseID(job.leaseId)
+        if let payloadLeaseID, try validateLeaseID(payloadLeaseID) != leaseId {
+            throw WorkerDaemonError.invalidJobPayload("payload leaseId does not match the job's lease")
+        }
+        return leaseId
     }
 
     func leaseBaseDirectory(for leaseId: String) throws -> String {
@@ -1185,7 +1205,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
 
     private func handleStartVM(_ job: MacComputeJobView) throws -> WorkerJobOutcome {
         let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
-        let leaseId = try Self.validateLeaseID(payload?.leaseId ?? job.leaseId)
+        let leaseId = try Self.leaseID(for: job, payloadLeaseID: payload?.leaseId)
 
         _ = try acquireLeaseSlotAndDirectories(for: leaseId)
 
@@ -1200,7 +1220,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             throw WorkerDaemonError.invalidJobPayload("write_file requires payload")
         }
         let payload = try rawPayload.decodePayload(WriteFileJobPayload.self)
-        let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
+        let leaseId = try Self.leaseID(for: job, payloadLeaseID: payload.leaseId)
 
         guard let data = Data(base64Encoded: payload.dataBase64) else {
             throw WorkerDaemonError.invalidJobPayload("write_file dataBase64 is not valid base64")
@@ -1245,7 +1265,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             throw WorkerDaemonError.invalidJobPayload("read_file requires payload")
         }
         let payload = try rawPayload.decodePayload(ReadFileJobPayload.self)
-        let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
+        let leaseId = try Self.leaseID(for: job, payloadLeaseID: payload.leaseId)
 
         let requestedMax = payload.maxBytes ?? Self.defaultMaxReadBytes
         let limit = max(1, min(requestedMax > 0 ? requestedMax : Self.defaultMaxReadBytes, Self.hardMaxReadBytes))
@@ -1304,7 +1324,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         guard let rawExecutable = payload.argv.first, !rawExecutable.isEmpty else {
             throw WorkerDaemonError.invalidJobPayload("exec argv must be non-empty")
         }
-        let leaseId = try Self.validateLeaseID(payload.leaseId ?? job.leaseId)
+        let leaseId = try Self.leaseID(for: job, payloadLeaseID: payload.leaseId)
         let dirs = try acquireLeaseSlotAndDirectories(for: leaseId)
 
         let cwdPath: String
@@ -1325,31 +1345,37 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             min(payload.timeoutSeconds ?? Self.defaultExecTimeoutSeconds, Self.maxExecTimeoutSeconds)
         )
 
-        let useNestedSeatbelt = enforceSeatbeltOnExec && !WorkerSandbox.isCurrentProcessSandboxed()
-        var tempProfileURL: URL?
-        defer {
-            if let tempProfileURL {
-                try? FileManager.default.removeItem(at: tempProfileURL)
+        for marker in uncleanedExecs {
+            guard await marker.killAll(timeout: tenantCleanupTimeout) else {
+                throw WorkerDaemonError.driverError(Self.uncleanedExecMessage)
             }
+            uncleanedExecs.removeAll { $0 == marker }
         }
 
         let process = Process()
-        if useNestedSeatbelt {
+        let tenantMarker = TenantProcessMarker()
+        if enforceSeatbeltOnExec {
+            guard !isWorkerSandboxed() else {
+                throw WorkerDaemonError.workspaceJailViolation(
+                    "exec needs its own Seatbelt profile, which cannot be applied inside --sandbox. Run the sandboxed-workspace driver without --sandbox."
+                )
+            }
             guard FileManager.default.isExecutableFile(atPath: WorkerSandbox.sandboxExecPath) else {
                 throw WorkerSandboxError.sandboxExecUnavailable
+            }
+            guard TenantProcessMarker.isSupported else {
+                throw WorkerDaemonError.workspaceJailViolation(
+                    "exec is unavailable: this macOS version does not provide sandbox_check, which is needed to stop leftover processes"
+                )
             }
             let profile = try Self.generateLeaseExecSeatbeltProfile(
                 leaseDir: dirs.base,
                 executablePath: executablePath
-            )
-            let profileFile = URL(fileURLWithPath: dirs.tmp, isDirectory: true)
-                .appendingPathComponent(".seatbelt-\(UUID().uuidString).sb")
-            try profile.write(to: profileFile, atomically: true, encoding: .utf8)
-            _ = Darwin.chmod(profileFile.path, 0o600)
-            tempProfileURL = profileFile
+            ) + tenantMarker.profileRule
 
+            // Passed inline: a profile file could be swapped by the tenant before it is read.
             process.executableURL = URL(fileURLWithPath: WorkerSandbox.sandboxExecPath)
-            process.arguments = ["-f", profileFile.path, executablePath] + execArgs
+            process.arguments = ["-p", profile, executablePath] + execArgs
         } else {
             process.executableURL = URL(fileURLWithPath: executablePath)
             process.arguments = execArgs
@@ -1406,6 +1432,11 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
                 continuation.resume(returning: result)
             }
         }
+        // Nothing the tenant started may outlive the exec, including detached daemons.
+        if enforceSeatbeltOnExec, await !tenantMarker.killAll(timeout: tenantCleanupTimeout) {
+            uncleanedExecs.append(tenantMarker)
+            throw WorkerDaemonError.driverError(Self.uncleanedExecMessage)
+        }
 
         let elapsed = startClock.duration(to: ContinuousClock.now)
         let durationMs = Int64(elapsed.components.seconds) * 1000
@@ -1423,6 +1454,9 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             "stderrTruncated": .bool(drainResult.stderrTruncated)
         ]))
     }
+
+    private static let uncleanedExecMessage =
+        "exec left processes that could not be stopped; no further exec will run until they are gone"
 
     private struct ExecDrainResult: Sendable {
         var stdout: Data
@@ -1565,7 +1599,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
 
     private func handleStopOrDeleteVM(_ job: MacComputeJobView, wipeWorkspace: Bool) throws -> WorkerJobOutcome {
         let payload = try job.payload?.decodePayload(LifecycleVMJobPayload.self)
-        let leaseId = try Self.validateLeaseID(payload?.leaseId ?? job.leaseId)
+        let leaseId = try Self.leaseID(for: job, payloadLeaseID: payload?.leaseId)
 
         activeLeases.remove(leaseId)
         if wipeWorkspace {
@@ -1584,6 +1618,20 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
 
     // MARK: - Executable Resolution & Per-Lease Seatbelt Profile
 
+    /// Read-only system locations an `exec` job may run binaries from, besides Xcode and its own lease.
+    private static let systemExecutableDirectories = [
+        "/bin", "/usr/bin", "/usr/sbin", "/sbin", "/usr/libexec", "/System/Library", "/Library/Developer"
+    ]
+
+    /// Rejects anything that could end a quoted SBPL string or start a new form or comment.
+    private static func validateProfileLiteral(_ path: String, label: String) throws {
+        try WorkerSandbox.validateSandboxPath(path, label: label, forbidUserHomes: true)
+        let forbidden = CharacterSet(charactersIn: "\"'\\();").union(.controlCharacters).union(.newlines)
+        guard path.rangeOfCharacter(from: forbidden) == nil else {
+            throw WorkerSandboxError.invalidPath("\(label) contains characters that are not allowed in a sandbox profile")
+        }
+    }
+
     private func resolveExecutablePath(_ raw: String, leaseId: String, insideWorkDir workDir: String) throws -> String {
         guard !raw.contains("\0") else {
             throw WorkerDaemonError.workspaceJailViolation("Executable path contains NUL byte")
@@ -1596,11 +1644,15 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             return jailed
         }
         if raw.hasPrefix("/") {
-            let canon = WorkerSandbox.canonicalPath(raw)
-            if canon == "/Users" || canon.hasPrefix("/Users/") ||
-                canon == "/Volumes" || canon.hasPrefix("/Volumes/") {
-                throw WorkerDaemonError.workspaceJailViolation("Refusing to execute binary inside /Users or /Volumes")
+            let canon = Self.posixCanonicalPath(raw)
+            let leaseBase = try leaseBaseDirectory(for: leaseId)
+            let allowedDirectories = Self.systemExecutableDirectories + Self.resolvedReadOnlyXcodeAppPaths() + [leaseBase]
+            guard allowedDirectories.contains(where: { canon.hasPrefix($0 + "/") }) else {
+                throw WorkerDaemonError.workspaceJailViolation(
+                    "Executable '\(raw)' is outside this lease and the system tool directories"
+                )
             }
+            // Keep the requested name: some system tools choose their behavior from argv[0].
             return raw
         }
         if raw.contains("/") {
@@ -1612,7 +1664,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
                 return candidate
             }
         }
-        let workCandidate = (workDir as NSString).appendingPathComponent(raw)
+        let workCandidate = try resolveJailedPath(leaseId: leaseId, rawPath: raw)
         if FileManager.default.isExecutableFile(atPath: workCandidate) {
             return workCandidate
         }
@@ -1655,10 +1707,15 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     /// - Read/write strictly inside this single lease directory (`leaseDir`) and `/dev/null`
     /// - Explicit denies on `/Users`, `/Volumes`, `/Applications`, `LaunchAgents`/`LaunchDaemons`
     static func generateLeaseExecSeatbeltProfile(leaseDir: String, executablePath: String) throws -> String {
-        try WorkerSandbox.validateSandboxPath(leaseDir, label: "leaseDir", forbidUserHomes: true)
         let canonLease = posixCanonicalPath(leaseDir)
         let rawLease = URL(fileURLWithPath: leaseDir).standardizedFileURL.path
         let canonExec = posixCanonicalPath(executablePath)
+        for path in [leaseDir, canonLease, rawLease] {
+            try validateProfileLiteral(path, label: "leaseDir")
+        }
+        for path in [executablePath, canonExec] {
+            try validateProfileLiteral(path, label: "executablePath")
+        }
         let xcodeAppPaths = resolvedReadOnlyXcodeAppPaths()
         let xcodeSubpathRules = xcodeAppPaths.map { "    (subpath \"\($0)\")" }.joined(separator: "\n")
 
@@ -1847,7 +1904,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             }
             do {
                 let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
-                let leaseId = try SandboxedWorkspaceExecutor.validateLeaseID(payload?.leaseId ?? job.leaseId)
+                let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: payload?.leaseId)
                 guard leaseToVMID[leaseId] == nil else {
                     return .failed("A VM is already running for lease '\(leaseId)'")
                 }
@@ -1881,7 +1938,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         case "stop_vm", "delete_vm":
             do {
                 let payload = try job.payload?.decodePayload(LifecycleVMJobPayload.self)
-                let leaseId = try SandboxedWorkspaceExecutor.validateLeaseID(payload?.leaseId ?? job.leaseId)
+                let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: payload?.leaseId)
                 if let vmID = leaseToVMID[leaseId] {
                     try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
                     leaseToVMID.removeValue(forKey: leaseId)
@@ -1990,12 +2047,22 @@ actor WorkerDaemon {
             )
         }
 
+        guard config.accessPolicy != .publicPool || config.driver == .virtualization else {
+            throw WorkerDaemonError.driverError(Self.publicPoolDriverMessage)
+        }
+
         self.config = config
         self.backend = MacComputeBackendClient(baseURL: config.backendURL, apiToken: config.apiToken)
 
         let attestDir = config.attestationStorageDirectory
-            ?? URL(fileURLWithPath: config.leaseRoot, isDirectory: true)
-                .appendingPathComponent(".attestation", isDirectory: true)
+            ?? Self.defaultAttestationDirectory(leaseRoot: config.leaseRoot)
+        if config.attestationStorageDirectory == nil {
+            // Earlier versions kept the identity key inside the lease root, where jobs could read it.
+            // Delete it rather than migrate it: a key that may have been copied must not stay in use.
+            try? FileManager.default.removeItem(
+                at: URL(fileURLWithPath: config.leaseRoot, isDirectory: true).appendingPathComponent(".attestation")
+            )
+        }
         self.attestationService = attestationService ?? HardwareAttestationService(
             storageDirectory: attestDir,
             forceSoftwareFallback: config.allowDevAttestation
@@ -2055,6 +2122,16 @@ actor WorkerDaemon {
         }
 
         self.logger = logger
+    }
+
+    static let publicPoolDriverMessage =
+        "--access-policy public_pool requires --driver virtualization (sandboxed-workspace has no VM isolation between tenants)"
+
+    /// The node identity key lives beside the lease root, never inside it.
+    static func defaultAttestationDirectory(leaseRoot: String) -> URL {
+        let root = URL(fileURLWithPath: leaseRoot, isDirectory: true).standardizedFileURL
+        return root.deletingLastPathComponent()
+            .appendingPathComponent(root.lastPathComponent + "-attestation", isDirectory: true)
     }
 
     var currentNodeId: String? { nodeId }
@@ -2313,17 +2390,19 @@ actor WorkerDaemon {
 
     // MARK: - Attestation & Posture
 
-    private func collectLivePosture() -> HostSecurityPosture {
+    /// Claims VM lockdown and userspace networking only when jobs really run inside VMs.
+    func collectLivePosture() -> HostSecurityPosture {
+        let runsInVMs = config.driver == .virtualization
         let policy = VMNetworkPolicy(
             mode: .egressTunnel,
             egressTunnel: .defaultDittoRelay,
-            useUserspaceBridge: true,
+            useUserspaceBridge: runsInVMs,
             egressPolicy: config.egressPolicy
         )
         return HostSecurityVerifier.collectPosture(
             attestationService: attestationService,
             enforceDenyAttach: false,
-            vmLockdownCompliant: true,
+            vmLockdownCompliant: runsInVMs,
             networkPolicy: policy
         )
     }
@@ -2560,12 +2639,29 @@ actor WorkerDaemon {
     // MARK: - Ready File
 
     private func writeReadyFile(_ status: WorkerReadyStatus, to path: String) throws {
-        let url = URL(fileURLWithPath: path)
-        let parent = url.deletingLastPathComponent()
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(status)
-        try data.write(to: url, options: .atomic)
+        // Renamed into place so a watcher never reads partial JSON. The temporary name is fixed
+        // because --sandbox allows only these two exact paths.
+        let staging = WorkerSandbox.readyFileStagingPath(for: path)
+        unlink(staging)
+        let fd = Darwin.open(staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw WorkerDaemonError.driverError("Failed to write --ready-file '\(path)' (errno \(errno))")
+        }
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            try handle.close()
+            guard rename(staging, path) == 0 else {
+                throw WorkerDaemonError.driverError("Failed to publish --ready-file '\(path)' (errno \(errno))")
+            }
+        } catch {
+            unlink(staging)
+            throw error
+        }
     }
 }

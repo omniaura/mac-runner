@@ -624,8 +624,9 @@ final class WorkerDaemonTests: XCTestCase {
         let enroll = try XCTUnwrap(backendServer.enrollRequests.first)
         XCTAssertEqual(enroll.accessPolicy, "owner_only")
         XCTAssertEqual(enroll.egressPolicy, "ditto_relay")
-        XCTAssertTrue(enroll.userspaceNetworkIsolated)
-        XCTAssertTrue(enroll.egressRelayEnforced)
+        // sandboxed-workspace runs jobs on the host, so it must not claim VM network isolation.
+        XCTAssertFalse(enroll.userspaceNetworkIsolated)
+        XCTAssertFalse(enroll.egressRelayEnforced)
         XCTAssertEqual(enroll.consent.consentVersion, "mac-compute-v1")
         XCTAssertEqual(Set(enroll.consent.acknowledgedRiskIds), Set(MacComputeConsentInput.requiredRiskIDs))
         XCTAssertTrue(

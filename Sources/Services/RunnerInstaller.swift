@@ -224,15 +224,11 @@ actor RunnerArchiveCache {
     }
 
     private static func restoreOwnershipIfNeeded(at directory: URL, invokingUser: String?) {
-        guard let invokingUser, UserIsolationService.isValidUsername(invokingUser) else { return }
-        let chown = Process()
-        chown.executableURL = URL(fileURLWithPath: "/usr/sbin/chown")
-        chown.arguments = ["-R", "\(invokingUser):staff", directory.path]
-        chown.environment = ProcessExecutor.minimalSystemEnvironment
-        chown.standardOutput = FileHandle.nullDevice
-        chown.standardError = FileHandle.nullDevice
-        try? chown.run()
-        chown.waitUntilExit()
+        guard let invokingUser else { return }
+        let skipped = SafeOwnership.restore(at: directory.path, username: invokingUser)
+        if !skipped.isEmpty {
+            print("Could not restore ownership of: \(skipped.joined(separator: ", "))")
+        }
     }
 }
 

@@ -76,22 +76,16 @@ class ConfigService {
     private func restoreOwnershipIfNeeded() throws {
         guard let invokingUser, UserIsolationService.isValidUsername(invokingUser) else { return }
 
-        let chown = Process()
-        chown.executableURL = URL(fileURLWithPath: "/usr/sbin/chown")
-        chown.arguments = ["-R", "\(invokingUser):staff", configDirectory.path]
-        chown.environment = ProcessExecutor.minimalSystemEnvironment
+        let skipped = SafeOwnership.restore(at: configDirectory.path, username: invokingUser)
+        try Self.requireRestored([configDirectory.path, configFile.path], skipped: skipped)
+    }
 
-        let pipe = Pipe()
-        chown.standardOutput = pipe
-        chown.standardError = pipe
-        try chown.run()
-        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
-        chown.waitUntilExit()
-
-        guard chown.terminationStatus == 0 else {
-            let output = String(data: outputData, encoding: .utf8) ?? ""
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: output])
-        }
+    /// Unrelated entries may be skipped, but the user must be able to read their own config.
+    static func requireRestored(_ paths: [String], skipped: [String]) throws {
+        guard let path = paths.first(where: skipped.contains) else { return }
+        throw CocoaError(.fileWriteUnknown, userInfo: [
+            NSLocalizedDescriptionKey: "Could not restore ownership of '\(path)'. Check it for links or access control lists."
+        ])
     }
 }
 
@@ -212,39 +206,44 @@ class RunnerDirectory {
         }
     }
 
-    /// Create a directory owned by the service user via sudo.
+    /// Create a directory as the service user, so it owns the result and root never touches
+    /// paths that CI jobs can write to.
     static func createDirectoryWithSudo(at path: String, owner: String) throws {
-        guard UserIsolationService.isValidUsername(owner),
-              path.hasPrefix("/"),
-              !path.contains("\0"),
-              !URL(fileURLWithPath: path).pathComponents.contains("..") else {
-            throw RunnerDirectoryError.refusedUnsafeRemoval(path)
-        }
-        // mkdir -p
         let mkdir = Process()
         mkdir.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        mkdir.arguments = ["-n", "/bin/mkdir", "-p", path]
+        mkdir.arguments = try createDirectoryArguments(at: path, owner: owner)
         mkdir.environment = ProcessExecutor.minimalSystemEnvironment
         mkdir.standardOutput = FileHandle.nullDevice
         mkdir.standardError = FileHandle.nullDevice
         try mkdir.run()
         mkdir.waitUntilExit()
 
-        // chown -R
-        let chown = Process()
-        chown.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        chown.arguments = ["-n", "/usr/sbin/chown", "-R", "\(owner):staff", path]
-        chown.environment = ProcessExecutor.minimalSystemEnvironment
-        chown.standardOutput = FileHandle.nullDevice
-        chown.standardError = FileHandle.nullDevice
-        try chown.run()
-        chown.waitUntilExit()
+        guard mkdir.terminationStatus == 0 else {
+            throw RunnerDirectoryError.sudoCreationFailed(path)
+        }
+    }
+
+    static func createDirectoryArguments(at path: String, owner: String) throws -> [String] {
+        guard UserIsolationService.isValidUsername(owner),
+              path.hasPrefix("/"),
+              !path.contains("\0"),
+              !URL(fileURLWithPath: path).pathComponents.contains("..") else {
+            throw RunnerDirectoryError.refusedUnsafePath(path)
+        }
+        let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return UserIsolationService.sudoShellArguments(
+            username: owner,
+            shell: "/bin/bash",
+            command: "/bin/mkdir -p \(quoted) && [ -w \(quoted) ]"
+        )
     }
 }
 
 enum RunnerDirectoryError: LocalizedError {
     case refusedUnsafeRemoval(String)
     case sudoRemovalFailed(String)
+    case refusedUnsafePath(String)
+    case sudoCreationFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -252,6 +251,10 @@ enum RunnerDirectoryError: LocalizedError {
             return "Refusing to remove '\(path)': not a Mac Runner workspace directory."
         case .sudoRemovalFailed(let path):
             return "Failed to remove '\(path)'. Run 'mac-runner setup' to restore sudo access, or delete it manually."
+        case .refusedUnsafePath(let path):
+            return "Refusing to create '\(path)': not a valid runner directory."
+        case .sudoCreationFailed(let path):
+            return "Failed to create '\(path)' as the service user. Run 'mac-runner setup' to repair its home directory and sudo access."
         }
     }
 }
