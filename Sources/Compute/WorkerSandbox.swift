@@ -324,6 +324,12 @@ enum WorkerSandbox {
             lines.append("    (subpath \"\(rawRoot)\")")
         }
         lines.append(")")
+        lines.append(";; Worker identity key directory, kept outside the lease data root")
+        lines.append("(allow file-read* file-write*")
+        for path in pathSpellings(WorkerDaemon.defaultAttestationDirectory(leaseRoot: rawRoot).path) {
+            lines.append("    (subpath \"\(path)\")")
+        }
+        lines.append(")")
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))")
         lines.append("")
 
@@ -386,6 +392,31 @@ enum WorkerSandbox {
         lines.append("")
 
         return lines.joined(separator: "\n")
+    }
+
+    /// The ready file is written here, then renamed into place.
+    static func readyFileStagingPath(for readyFile: String) -> String { readyFile + ".tmp" }
+
+    /// Extra rule for the exact `--ready-file` path plus its staging name. The ready file's directory
+    /// is often shared, such as `/tmp`, so it is never opened up as a whole.
+    static func readyFileRule(for readyFile: String) throws -> String {
+        let paths = pathSpellings(readyFile)
+        for path in paths { try validateSandboxPath(path, label: "readyFilePath", forbidUserHomes: true) }
+        let parents = pathSpellings((readyFile as NSString).deletingLastPathComponent)
+        func literals(_ paths: [String]) -> String { paths.map { "(literal \"\($0)\")" }.joined(separator: " ") }
+        return """
+
+        ;; Explicit --ready-file output target
+        (allow file-read-metadata \(literals(parents)))
+        (allow file-read* file-write* \(literals(paths + paths.map(readyFileStagingPath))))
+
+        """
+    }
+
+    /// `path` with symlinks resolved, then as given when that differs.
+    private static func pathSpellings(_ path: String) -> [String] {
+        let canonical = SandboxedWorkspaceExecutor.posixCanonicalPath(path)
+        return canonical == path ? [path] : [canonical, path]
     }
 
     private static func renderRemoteSocketRule(endpoint: String, label: String) throws -> String {
@@ -571,10 +602,15 @@ enum WorkerSandbox {
         fi
 
         # 2. Provision dedicated lease data root (0700 owned by service user, outside /Users)
-        /bin/mkdir -p "${LEASE_ROOT}" "${LEASE_ROOT}/tmp" "${LOG_DIR}" "$(dirname "${PROFILE_PATH}")"
-        /usr/sbin/chown -R "${SERVICE_USER}:daemon" "${LEASE_ROOT}" "${LOG_DIR}"
-        /bin/chmod 0700 "${LEASE_ROOT}" "${LEASE_ROOT}/tmp"
-        /bin/chmod 0750 "${LOG_DIR}"
+        #    Never recurse: on re-runs these are writable by the service user, and a recursive chown
+        #    would re-own any root file hard-linked into them. Root only touches entries of root-owned
+        #    parents; anything inside the lease root is created by the service user itself.
+        /bin/mkdir -p "${LEASE_ROOT}" "${LEASE_ROOT}-attestation" "${LOG_DIR}" "$(dirname "${PROFILE_PATH}")"
+        /usr/sbin/chown -h "${SERVICE_USER}:daemon" "${LEASE_ROOT}" "${LEASE_ROOT}-attestation" "${LOG_DIR}"
+        /bin/chmod -h 0700 "${LEASE_ROOT}" "${LEASE_ROOT}-attestation"
+        /bin/chmod -h 0750 "${LOG_DIR}"
+        /usr/bin/sudo -n -u "${SERVICE_USER}" /bin/mkdir -p "${LEASE_ROOT}/tmp"
+        /usr/bin/sudo -n -u "${SERVICE_USER}" /bin/chmod -h 0700 "${LEASE_ROOT}/tmp"
 
         # 3. Install read-only Seatbelt profile, LaunchDaemon plist, and companion pf egress anchor
         /usr/sbin/chown root:wheel "${PROFILE_PATH}" "${PLIST_PATH}"

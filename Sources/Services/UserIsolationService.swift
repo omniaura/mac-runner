@@ -122,25 +122,23 @@ class UserIsolationService {
         }
     }
 
-    func setupHomeDirectory(for username: String) throws {
+    /// - Parameter keepsExistingProfile: Leaves a `.zprofile` alone, since it may have been customized.
+    func setupHomeDirectory(for username: String, keepsExistingProfile: Bool = false) throws {
         guard Self.isValidUsername(username) else {
             throw IsolationError.homeSetupFailed("Invalid username '\(username)'")
         }
         let homePath = "/Users/\(username)"
-        let runnersPath = "\(homePath)/.mac-runner/runners"
         let tmpPath = "\(homePath)/.tmp"
 
-        // Create home, runners, and tmp directories
-        for dir in [runnersPath, tmpPath] {
-            try ProcessExecutor.runSudoOrThrow(
-                arguments: ["-n", "/bin/mkdir", "-p", dir],
-                errorMessage: "Failed to create directory: \(dir)"
-            )
-        }
-        // Ensure TMPDIR is private
+        // Root only creates the home itself (its parent, /Users, is root-owned) and never recurses:
+        // everything below it is writable by CI jobs, which can plant symlinks and hard links.
         try ProcessExecutor.runSudoOrThrow(
-            arguments: ["-n", "/bin/chmod", "700", tmpPath],
-            errorMessage: "Failed to set permissions on TMPDIR: \(tmpPath)"
+            arguments: ["-n", "/bin/mkdir", "-p", homePath],
+            errorMessage: "Failed to create directory: \(homePath)"
+        )
+        try ProcessExecutor.runSudoOrThrow(
+            arguments: ["-n", "/usr/sbin/chown", "-h", "\(username):staff", homePath],
+            errorMessage: "Failed to set owner on: \(homePath)"
         )
 
         // Write .zprofile with Homebrew PATH, resource limits, and TMPDIR
@@ -160,27 +158,47 @@ class UserIsolationService {
         # Fall back to hard limit if the preferred value exceeds it
         ulimit -n \(ResourceLimits.defaultOpenFileLimit) 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
         """
-        let zprofilePath = "\(homePath)/.zprofile"
 
-        // Write via sudo tee
-        let tee = Process()
-        tee.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        tee.arguments = ["-n", "/usr/bin/tee", zprofilePath]
-        tee.environment = ProcessExecutor.minimalSystemEnvironment
-        let inputPipe = Pipe()
-        tee.standardInput = inputPipe
-        tee.standardOutput = FileHandle.nullDevice
-        tee.standardError = FileHandle.nullDevice
-        try tee.run()
-        inputPipe.fileHandleForWriting.write(zprofileContent.data(using: .utf8)!)
-        inputPipe.fileHandleForWriting.closeFile()
-        tee.waitUntilExit()
-
-        // chown the entire home to the service user
-        _ = try ProcessExecutor.runSudo(
-            arguments: ["-n", "/usr/sbin/chown", "-R", "\(username):staff", homePath],
-            silent: true
+        // Populate the home as the service user, so nothing planted there is followed by root.
+        let populate = Process()
+        populate.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        populate.arguments = Self.sudoShellArguments(
+            username: username,
+            shell: "/bin/bash",
+            command: Self.populateHomeCommand(homePath: homePath, keepsExistingProfile: keepsExistingProfile)
         )
+        populate.environment = ProcessExecutor.minimalSystemEnvironment
+        let inputPipe = Pipe()
+        populate.standardInput = inputPipe
+        populate.standardOutput = FileHandle.nullDevice
+        populate.standardError = FileHandle.nullDevice
+        try populate.run()
+        try? inputPipe.fileHandleForWriting.write(contentsOf: Data(zprofileContent.utf8))
+        try? inputPipe.fileHandleForWriting.close()
+        populate.waitUntilExit()
+        guard populate.terminationStatus == 0 else {
+            throw IsolationError.homeSetupFailed(
+                "'\(username)' could not write to \(homePath). Check that it owns the directory and its contents."
+            )
+        }
+    }
+
+    /// Shell command, run as the service user, that creates its runner and temp directories and
+    /// replaces `.zprofile` with stdin. A directory it cannot write to, such as a root-owned one left
+    /// by an interrupted setup of an earlier version, is moved aside instead of being re-owned by root.
+    /// So is one it does not own, such as a `.tmp` that a job replaced with a link to `/tmp`.
+    static func populateHomeCommand(homePath: String, keepsExistingProfile: Bool = false) -> String {
+        let publish = "/bin/mv -f .zprofile.new .zprofile"
+        return """
+        set -e; umask 022; cd '\(homePath)'; \
+        for dir in .mac-runner .mac-runner/runners .tmp; do \
+        if [ -e "$dir" ] && { [ ! -w "$dir" ] || [ ! -O "$dir" ]; }; then /bin/mv "$dir" "$dir.unwritable.$(/bin/date +%s).$$"; fi; \
+        done; \
+        /bin/mkdir -p .mac-runner/runners .tmp; /bin/chmod 700 .tmp; \
+        [ -w .mac-runner/runners ]; [ -w .tmp ]; \
+        /bin/cat > .zprofile.new; \
+        \(keepsExistingProfile ? "if [ -s .zprofile ]; then /bin/rm .zprofile.new; else \(publish); fi" : publish)
+        """
     }
 
     // MARK: - Process Management
@@ -247,21 +265,24 @@ class UserIsolationService {
 
     // MARK: - Sudoers
 
-    func installSudoersEntry(mainUsername: String, serviceUsername: String) throws {
-        guard Self.isValidUsername(mainUsername), Self.isValidUsername(serviceUsername) else {
+    /// Sudoers rules letting `mainUsername` act as the unprivileged service user, and nothing else.
+    ///
+    /// Never add a root rule here. `*` in sudoers arguments also matches spaces and `/`, so a
+    /// wildcard path argument lets the caller append any other path.
+    static func sudoersEntry(mainUsername: String, serviceUsername: String) throws -> String {
+        guard isValidUsername(mainUsername), isValidUsername(serviceUsername) else {
             throw IsolationError.sudoersInstallFailed("Invalid username for sudoers entry")
         }
-
-        // Allow the main user to run sudo -u _macrunner for zsh/bash and kill without password
-        // Restrict shell to specific arguments patterns needed for runner management
-        let entry = """
+        return """
         # Mac Runner: allow \(mainUsername) to manage runner processes as \(serviceUsername)
         \(mainUsername) ALL=(\(serviceUsername)) NOPASSWD: /bin/bash -l -c *
         \(mainUsername) ALL=(\(serviceUsername)) NOPASSWD: /bin/zsh -l -c *
-        \(mainUsername) ALL=(root) NOPASSWD: /bin/kill
-        \(mainUsername) ALL=(root) NOPASSWD: /bin/mkdir -p /Users/\(serviceUsername)/*
-        \(mainUsername) ALL=(root) NOPASSWD: /usr/sbin/chown -R \(serviceUsername)\\:staff /Users/\(serviceUsername)/*
+
         """
+    }
+
+    func installSudoersEntry(mainUsername: String, serviceUsername: String) throws {
+        let entry = try Self.sudoersEntry(mainUsername: mainUsername, serviceUsername: serviceUsername)
 
         // Create an isolated 0o700 temporary directory and write the sudoers file atomically
         // with O_CREAT|O_EXCL|O_NOFOLLOW at mode 0o440 to prevent TOCTOU/symlink privilege escalation.
@@ -350,6 +371,43 @@ class UserIsolationService {
 
     func hasSudoersEntry() -> Bool {
         FileManager.default.fileExists(atPath: sudoersPath)
+    }
+
+    /// Whether `sudo -l` output still lists the passwordless root rules older versions installed.
+    /// Those stay in place until `mac-runner setup` rewrites the file.
+    static func listsLegacyRootRules(_ sudoListOutput: String) -> Bool {
+        sudoListOutput.split(separator: "\n").contains { line in
+            line.contains("(root)") && line.contains("NOPASSWD:") &&
+                ["/usr/sbin/chown -R", "/bin/mkdir -p /Users/", "/bin/kill"].contains { line.contains($0) }
+        }
+    }
+
+    static let legacySudoersWarning =
+        "The installed sudoers entry is outdated. Run 'sudo mac-runner setup' to replace it."
+
+    /// Under `sudo mac-runner`, a plain `sudo -l` would list root's rules, not the invoking user's.
+    static func sudoListArguments(invokingUser: String?) -> [String] {
+        ["-n", "-l"] + (invokingUser.map { ["-U", $0] } ?? [])
+    }
+
+    func hasLegacyRootSudoersRules() -> Bool {
+        guard hasSudoersEntry(),
+              let result = try? ProcessExecutor.run(
+                  "/usr/bin/sudo",
+                  arguments: Self.sudoListArguments(
+                      invokingUser: ConfigService.invokingUser(
+                          effectiveUserID: geteuid(),
+                          environment: ProcessInfo.processInfo.environment
+                      )
+                  ),
+                  timeout: 5
+              ),
+              result.succeeded else {
+            // Not a false negative: sudo lists rules without a password when any rule is NOPASSWD,
+            // as all legacy ones are (`listpw` in sudoers(5)).
+            return false
+        }
+        return Self.listsLegacyRootRules(result.output)
     }
 
     func authenticateAdministratorAccess() throws {

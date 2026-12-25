@@ -527,7 +527,7 @@ struct Tier2VerificationPolicy: Codable, Sendable, Equatable {
         maxReportAgeSeconds: 300,
         allowedFutureSkewSeconds: 30,
         requireSecureEnclaveKey: true,
-        requireVerifiedFullBootSecurity: false,
+        requireVerifiedFullBootSecurity: true,
         expectedTeamID: nil,
         allowedBinarySHA256s: nil,
         rejectDevOverrides: true,

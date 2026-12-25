@@ -703,9 +703,11 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             reasons.append("ssv-root-not-sealed-snapshot")
         }
 
-        // 3. Apple Silicon Boot Security Policy: Full Security when readable; explicit failure if Reduced/Permissive
+        // 3. Apple Silicon Boot Security Policy: never Reduced/Permissive; strict MDM also needs proof of Full
         if bootSecurity.isExplicitlyDowngraded {
             reasons.append("boot-security-downgraded:\(bootSecurity.rawValue)")
+        } else if targetTier == .tier2StrictMDM && bootSecurity != .fullSecurity {
+            reasons.append("boot-security-not-verified-full:\(bootSecurity.rawValue)")
         }
 
         // 4. Valid code signature + Hardened Runtime + no get-task-allow + non-ad-hoc + Apple signing authority + no DYLD bypasses
@@ -1123,28 +1125,77 @@ enum HostSecurityVerifier {
     // MARK: - 3. Apple Silicon Boot Security Policy Check
 
     static func checkBootSecurityPolicy() -> (BootSecurityPolicy, String) {
-        // Primary: Read IOKit IODeviceTree:/chosen (works without root on Apple Silicon).
-        if let ioResult = readIOKitBootSecurityPolicy() {
-            return ioResult
+        // The chip-level properties can prove a downgrade but never Full Security.
+        if let downgrade = readIOKitBootSecurityDowngrade() {
+            return downgrade
         }
-
-        // Secondary fallback: try `bputil -d` (succeeds when running as root; gracefully handles non-root).
-        let bp = runTool("/usr/bin/bputil", arguments: ["-d"])
-        if bp.exitCode == 0 {
-            let lower = bp.output.lowercased()
-            if lower.contains("full security") {
-                return (.fullSecurity, "bputil")
-            } else if lower.contains("reduced security") {
-                return (.reducedSecurity, "bputil")
-            } else if lower.contains("permissive security") {
-                return (.permissiveSecurity, "bputil")
-            }
+        // The booted LocalPolicy, readable without root on Apple Silicon.
+        if let localPolicy = readLocalPolicy() {
+            return (localPolicy, "IODeviceTree:/chosen/asmb")
         }
-
-        return (.unreadable, "unreadable (non-root)")
+        let bputil = runTool("/usr/bin/bputil", arguments: ["-d"])
+        if bputil.exitCode == 0 {
+            let policy = parseBputilOutput(bputil.output)
+            if policy != .unreadable { return (policy, "bputil") }
+        }
+        return (.unreadable, "unreadable")
     }
 
-    private static func readIOKitBootSecurityPolicy() -> (BootSecurityPolicy, String)? {
+    /// Classifies the `lp-*` flags iBoot publishes from the booted LocalPolicy.
+    /// `smb0` marks Reduced Security, `smb0` with `smb1` marks Permissive Security, and `smb2` allows
+    /// third-party kernel extensions. Under Full Security all three are absent. `smb1` without `smb0`
+    /// is not a documented state, so it is reported as the weaker of the two policies.
+    /// Returns `nil` unless `lp-lpnh`, the policy's nonce hash, shows a LocalPolicy was published.
+    static func evaluateLocalPolicy(_ properties: [String: Data]) -> BootSecurityPolicy? {
+        guard properties["lp-lpnh"]?.isEmpty == false else { return nil }
+        func isSet(_ key: String) -> Bool { properties[key]?.contains { $0 != 0 } ?? false }
+        if isSet("lp-smb1") { return .permissiveSecurity }
+        if isSet("lp-smb0") || isSet("lp-smb2") { return .reducedSecurity }
+        return .fullSecurity
+    }
+
+    private static func readLocalPolicy() -> BootSecurityPolicy? {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen/asmb")
+        guard entry != 0 else { return nil }
+        defer { IOObjectRelease(entry) }
+        var unmanaged: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(entry, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let properties = unmanaged?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        return evaluateLocalPolicy(properties.compactMapValues { value in
+            if let data = value as? Data { return data }
+            if let number = value as? NSNumber { return Data([number.uint64Value == 0 ? 0 : 1]) }
+            return nil
+        })
+    }
+
+    /// Parses `bputil -d`, for example `Security Mode:               Full       (smb0): absent`.
+    /// Full Security also needs the line saying third-party kernel extensions are disabled.
+    static func parseBputilOutput(_ output: String) -> BootSecurityPolicy {
+        var mode = BootSecurityPolicy.unreadable
+        var allowsThirdPartyKexts: Bool?
+        for line in output.lowercased().split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, let value = parts[1].split(separator: " ").first else { continue }
+            switch (parts[0].trimmingCharacters(in: .whitespaces), value) {
+            case ("security mode", "full"): mode = .fullSecurity
+            case ("security mode", "reduced"): mode = .reducedSecurity
+            case ("security mode", "permissive"): mode = .permissiveSecurity
+            case ("3rd party kexts status", "enabled"): allowsThirdPartyKexts = true
+            case ("3rd party kexts status", "disabled"): allowsThirdPartyKexts = false
+            default: continue
+            }
+        }
+        guard mode == .fullSecurity else { return mode }
+        switch allowsThirdPartyKexts {
+        case false?: return .fullSecurity
+        case true?: return .reducedSecurity
+        case nil: return .unreadable
+        }
+    }
+
+    private static func readIOKitBootSecurityDowngrade() -> (BootSecurityPolicy, String)? {
         let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen")
         guard entry != 0 else { return nil }
         defer { IOObjectRelease(entry) }
@@ -1187,7 +1238,6 @@ enum HostSecurityVerifier {
 
         if let bootSec {
             switch bootSec {
-            case 2: return (.fullSecurity, "IODeviceTree:/chosen(boot-security)")
             case 1: return (.reducedSecurity, "IODeviceTree:/chosen(boot-security)")
             case 0: return (.permissiveSecurity, "IODeviceTree:/chosen(boot-security)")
             default: break
@@ -1209,7 +1259,6 @@ enum HostSecurityVerifier {
             if hasOverrides || certMode == 0 {
                 return (.reducedSecurity, "IODeviceTree:/chosen(effective-security-mode-ap+overrides)")
             }
-            return (.fullSecurity, "IODeviceTree:/chosen(effective-security-mode-ap)")
         }
 
         return nil

@@ -3,8 +3,8 @@ import Foundation
 /// Utility for managing process trees on macOS.
 ///
 /// Provides functions to recursively find descendant processes and terminate
-/// entire process trees. Supports both direct kill (for current user) and
-/// sudo-based kill (for processes owned by other users).
+/// entire process trees owned by the current user. Use
+/// `ProcessUtils.killProcessTree(_:serviceUser:)` for a dedicated service user's processes.
 enum ProcessTreeUtility {
     /// Recursively find all descendant PIDs of a given process.
     ///
@@ -44,30 +44,6 @@ enum ProcessTreeUtility {
         // Kill deepest children first to avoid orphaned processes
         for p in allPids.reversed() {
             kill(p, SIGTERM)
-        }
-    }
-
-    /// Kill an entire process tree using sudo (for processes owned by other users).
-    ///
-    /// Similar to `killProcessTree(_:)` but uses `sudo kill` to terminate
-    /// processes owned by a different user (e.g., service user in dedicated
-    /// user isolation mode).
-    ///
-    /// - Parameters:
-    ///   - pid: The root process ID to kill
-    ///   - username: The username that owns the processes (unused but kept for API clarity)
-    static func killProcessTreeWithSudo(_ pid: pid_t, username: String? = nil) {
-        let descendants = findDescendants(of: pid) + [pid]
-        // Kill in reverse order (deepest first)
-        for p in descendants.reversed() {
-            let kill = Process()
-            kill.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            kill.arguments = ["-n", "/bin/kill", "-TERM", String(p)]
-            kill.environment = ProcessExecutor.minimalSystemEnvironment
-            kill.standardOutput = FileHandle.nullDevice
-            kill.standardError = FileHandle.nullDevice
-            try? kill.run()
-            kill.waitUntilExit()
         }
     }
 }

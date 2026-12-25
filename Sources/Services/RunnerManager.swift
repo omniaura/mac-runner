@@ -839,6 +839,15 @@ class RunnerManager: ObservableObject {
             #endif
         } else {
             // Standard process-based isolation (.none or .dedicatedUser)
+            if case .dedicatedUser = isolation {
+                // Checked in the background: it runs sudo, which must not delay the start or the UI.
+                Task {
+                    let isOutdated = await Task.detached { UserIsolationService.shared.hasLegacyRootSudoersRules() }.value
+                    if isOutdated {
+                        logRunnerEvent(for: runner, message: "Warning: \(UserIsolationService.legacySudoersWarning)")
+                    }
+                }
+            }
             let process = try processManager.startProcess(
                 for: id,
                 executable: "\(runnerDir)/run.sh",

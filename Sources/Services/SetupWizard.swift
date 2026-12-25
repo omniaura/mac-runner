@@ -22,6 +22,36 @@ enum SetupWizard {
 
     // MARK: - Setup
 
+    /// Installs or refreshes the sudoers entry for the user who invoked setup.
+    private static func installSudoersEntry(serviceUsername: String) -> Bool {
+        // When running via sudo, NSUserName() returns "root".
+        // SUDO_USER contains the actual invoking user.
+        let mainUser = ProcessInfo.processInfo.environment["SUDO_USER"] ?? NSUserName()
+        if mainUser == "root" {
+            guard !isolationService.hasSudoersEntry() else {
+                print("Error: could not tell whose sudoers entry to update.")
+                print("Run 'sudo mac-runner setup' from the account that uses Mac Runner, not from a root shell.")
+                return false
+            }
+            print("Skipping sudoers entry (root already has full privileges).")
+            return true
+        }
+        guard isolationService.userExists(mainUser) else {
+            print("Error: '\(mainUser)' is not a valid local user account.")
+            print("Cannot create sudoers entry for an unknown user.")
+            return false
+        }
+        print("Installing sudoers entry for '\(mainUser)'...")
+        do {
+            try isolationService.installSudoersEntry(mainUsername: mainUser, serviceUsername: serviceUsername)
+            print("  Sudoers entry installed.")
+            return true
+        } catch {
+            print("Error: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     @MainActor
     static func runSetup() async {
         // Require root — all setup operations need administrator privileges.
@@ -45,6 +75,15 @@ enum SetupWizard {
         // Check if already enabled
         if case .dedicatedUser(let username) = config.settings.isolationMode {
             print("Isolation is already enabled (user: \(username)).")
+            // Rewrite the entry so installs made by older versions drop their root rules.
+            guard installSudoersEntry(serviceUsername: username) else { return }
+            do {
+                try isolationService.setupHomeDirectory(for: username, keepsExistingProfile: true)
+                print("  Home directory checked.")
+            } catch {
+                print("Error: \(error.localizedDescription)")
+                return
+            }
             print("Run 'sudo mac-runner setup --teardown' to disable.")
             return
         }
@@ -99,25 +138,7 @@ enum SetupWizard {
         }
 
         // Step 3: Install sudoers entry
-        // When running via sudo, NSUserName() returns "root".
-        // SUDO_USER contains the actual invoking user.
-        let mainUser = ProcessInfo.processInfo.environment["SUDO_USER"] ?? NSUserName()
-        if mainUser == "root" {
-            print("Skipping sudoers entry (root already has full privileges).")
-        } else if !isolationService.userExists(mainUser) {
-            print("Error: '\(mainUser)' is not a valid local user account.")
-            print("Cannot create sudoers entry for an unknown user.")
-            return
-        } else {
-            print("Installing sudoers entry for '\(mainUser)'...")
-            do {
-                try isolationService.installSudoersEntry(mainUsername: mainUser, serviceUsername: username)
-                print("  Sudoers entry installed.")
-            } catch {
-                print("Error: \(error.localizedDescription)")
-                return
-            }
-        }
+        guard installSudoersEntry(serviceUsername: username) else { return }
 
         // Step 4: Verify tool access
         print("Verifying tool access...")

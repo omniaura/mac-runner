@@ -19,6 +19,9 @@ actor MacOSVMManager {
     let maxDiskBytesPerVM: UInt64
 
     private var instances: [UUID: VMInstance] = [:]
+    /// While the registry cannot be read, the number of running VMs is unknown, so slot queries
+    /// report none available.
+    private var isRegistryReadable: Bool
     /// Monotonic per-VM lifecycle epoch to prevent stale async stop/start completions from clobbering newer transitions.
     private var lifecycleEpoch: [UUID: UInt64] = [:]
 
@@ -42,7 +45,9 @@ actor MacOSVMManager {
         self.hostPhysicalCPUs = hostPhysicalCPUs
         self.hostMemoryBytes = hostMemoryBytes
         self.maxDiskBytesPerVM = max(1, maxDiskBytesPerVM)
-        self.instances = Self.loadRegistry(from: self.registryURL)
+        let loaded = try? Self.loadRegistry(from: self.registryURL)
+        self.instances = loaded ?? [:]
+        self.isRegistryReadable = loaded != nil
     }
 
     // MARK: - Queries
@@ -63,7 +68,14 @@ actor MacOSVMManager {
     }
 
     func activeSlotCount() -> Int {
-        instances.values.filter { $0.state.occupiesHardwareSlot }.count
+        guard hasReadableRegistry() else { return maxConcurrentVMs }
+        return instances.values.filter { $0.state.occupiesHardwareSlot }.count
+    }
+
+    /// Retries an unreadable registry, so slots come back once the file is repaired.
+    private func hasReadableRegistry() -> Bool {
+        if !isRegistryReadable { try? synchronizeWithRegistry() }
+        return isRegistryReadable
     }
 
     func availableSlotCount() -> Int {
@@ -71,9 +83,10 @@ actor MacOSVMManager {
     }
 
     func slotSummary() -> VMSlotSummary {
+        let activeSlots = activeSlotCount()
         let active = instances.values.filter { $0.state.occupiesHardwareSlot }
         return VMSlotSummary(
-            activeSlots: active.count,
+            activeSlots: activeSlots,
             maxSlots: maxConcurrentVMs,
             totalVMs: instances.count,
             runningVMNames: active.map(\.name).sorted()
@@ -103,6 +116,9 @@ actor MacOSVMManager {
     /// lease ID and resource quota, allowing callers like `LeaseManager` to reconcile
     /// in-flight reservations without double-counting VMs already in `.starting`.
     func activeSlotOccupancy() -> (maxSlots: Int, slots: [(leaseID: UUID?, vcpus: Int, memoryBytes: UInt64)]) {
+        guard hasReadableRegistry() else {
+            return (maxConcurrentVMs, Array(repeating: (leaseID: nil, vcpus: 0, memoryBytes: 0), count: maxConcurrentVMs))
+        }
         let occupied = instances.values
             .filter { $0.state.occupiesHardwareSlot }
             .map { (leaseID: $0.leaseID, vcpus: $0.profile.quota.vcpus, memoryBytes: $0.profile.quota.memoryBytes) }
@@ -125,6 +141,7 @@ actor MacOSVMManager {
         forceFallbackCopy: Bool = false
     ) throws -> VMInstance {
         try profile.validate(hostPhysicalCPUs: hostPhysicalCPUs, hostMemoryBytes: hostMemoryBytes)
+        try synchronizeWithRegistry()
 
         if instances.values.contains(where: { $0.name == profile.name && $0.state != .destroyed }) {
             throw MacOSVMError.duplicateVMName(profile.name)
@@ -156,8 +173,12 @@ actor MacOSVMManager {
             leaseID: leaseID
         )
 
-        instances[vmID] = instance
-        try persistRegistry(upserting: instance)
+        do {
+            try persistRegistry(upserting: instance)
+        } catch {
+            try? cloneManager.wipeEphemeralWorkspace(for: vmID, secureWipe: false)
+            throw error
+        }
         return instance
     }
 
@@ -165,6 +186,7 @@ actor MacOSVMManager {
     /// and applying host-safe network isolation rules before boot.
     @discardableResult
     func startVM(namedOrID identifier: String) async throws -> VMInstance {
+        try synchronizeWithRegistry()
         guard var instance = vm(namedOrID: identifier) else {
             throw MacOSVMError.vmNotFound(identifier)
         }
@@ -191,13 +213,18 @@ actor MacOSVMManager {
         do {
             // Atomically verify & persist the .starting slot reservation under flock(LOCK_EX)
             // so concurrent tasks AND concurrent processes can never exceed maxConcurrentVMs.
-            try persistRegistry(upserting: instance, enforceSlotLimit: maxConcurrentVMs)
+            try withLockedRegistry { registry in
+                try Self.reserveStart(of: instance, in: &registry, limit: maxConcurrentVMs)
+            }
         } catch {
-            // Roll back initial .starting reservation if registry write or cross-process slot check fails.
-            instance.state = previousState
-            instance.ownerPID = previousOwnerPID
-            instance.lastError = error.localizedDescription
-            instances[instance.id] = instance
+            // Roll back our .starting reservation, unless the locked registry already replaced it
+            // with another process's authoritative record.
+            if var current = instances[instance.id], current.state == .starting, current.ownerPID == getpid() {
+                current.state = previousState
+                current.ownerPID = previousOwnerPID
+                current.lastError = error.localizedDescription
+                instances[instance.id] = current
+            }
             throw error
         }
 
@@ -295,6 +322,7 @@ actor MacOSVMManager {
         force: Bool = false,
         gracefulTimeout: TimeInterval = MacOSVMConstants.defaultGracefulShutdownTimeoutSeconds
     ) async throws -> VMInstance {
+        try synchronizeWithRegistry()
         guard var instance = vm(namedOrID: identifier) else {
             throw MacOSVMError.vmNotFound(identifier)
         }
@@ -353,14 +381,20 @@ actor MacOSVMManager {
     /// on its own, cleans up its `pf` policy and reconciles the registry to `.stopped`.
     @discardableResult
     func reconcileRunningState(for id: UUID) async -> VMInstance? {
-        guard var current = instances[id], current.state == .running else {
+        guard (try? synchronizeWithRegistry()) != nil,
+              var current = instances[id],
+              current.state == .running,
+              (try? ensureNotOwnedByOtherLiveProcess(current)) != nil else {
             return instances[id]
         }
+        let epoch = lifecycleEpoch[id]
         let stillRunning = await driver.isRunning(id: id)
         if stillRunning {
             return current
         }
-        let epoch = lifecycleEpoch[id]
+        guard lifecycleEpoch[id] == epoch, instances[id]?.state == .running else {
+            return instances[id]
+        }
         try? await networkIsolation.removePolicy(for: id, dryRun: applyNetworkRulesDryRun)
         guard lifecycleEpoch[id] == epoch, instances[id]?.state == .running else {
             return instances[id]
@@ -375,41 +409,99 @@ actor MacOSVMManager {
 
     /// Stops (if running), wipes the ephemeral APFS clone workspace, and removes the VM from registry.
     func destroyVM(namedOrID identifier: String, force: Bool = true) async throws {
-        guard let instance = vm(namedOrID: identifier) else {
+        let cached = vm(namedOrID: identifier)
+        try synchronizeWithRegistry()
+        guard let instance = vm(namedOrID: cached?.id.uuidString ?? identifier) else {
             throw MacOSVMError.vmNotFound(identifier)
         }
         guard instance.state != .starting else {
             throw MacOSVMError.invalidStateTransition(name: instance.name, from: .starting, action: "destroy")
         }
-
         try ensureNotOwnedByOtherLiveProcess(instance)
+        // Another manager started this VM since we last looked: the caller decided on stale state.
+        // With no earlier record, a slot held by this very process belongs to another manager in it.
+        let expectedLive = cached?.state.occupiesHardwareSlot ?? (instance.ownerPID != getpid())
+        guard expectedLive || !instance.state.occupiesHardwareSlot else {
+            throw MacOSVMError.invalidStateTransition(name: instance.name, from: instance.state, action: "destroy")
+        }
 
         if instance.state.occupiesHardwareSlot {
             _ = try await stopVM(namedOrID: instance.id.uuidString, force: force)
-        } else {
-            try await networkIsolation.removePolicy(for: instance.id, dryRun: applyNetworkRulesDryRun)
         }
 
-        // Re-verify actor state after async suspension so a concurrent startVM cannot have
-        // its ephemeral disk wiped out from underneath a live guest.
-        guard let latest = instances[instance.id], !latest.state.occupiesHardwareSlot else {
-            throw MacOSVMError.invalidStateTransition(
-                name: instance.name,
-                from: instances[instance.id]?.state ?? .destroyed,
-                action: "destroy"
-            )
-        }
-        _ = bumpEpoch(for: instance.id)
-
-        if latest.profile.securityPolicy.wipeEphemeralDiskOnTeardown {
-            try cloneManager.wipeEphemeralWorkspace(
-                for: latest.id,
-                secureWipe: latest.profile.securityPolicy.secureWipeOnTeardown
-            )
+        // Claim the VM as `.stopping` before suspending again, so neither a concurrent task nor
+        // another process can start it while its pf rules and disk are being removed.
+        let epoch = bumpEpoch(for: instance.id)
+        let claimed = try withLockedRegistry { registry in
+            guard var record = registry[instance.id] else {
+                throw MacOSVMError.vmNotFound(identifier)
+            }
+            guard !record.state.occupiesHardwareSlot else {
+                throw MacOSVMError.invalidStateTransition(name: record.name, from: record.state, action: "destroy")
+            }
+            record.state = .stopping
+            record.ownerPID = getpid()
+            registry[record.id] = record
+            return record
         }
 
-        instances.removeValue(forKey: latest.id)
-        try persistRegistry(removing: latest.id)
+        do {
+            try await networkIsolation.removePolicy(for: claimed.id, dryRun: applyNetworkRulesDryRun)
+            guard lifecycleEpoch[claimed.id] == epoch else {
+                throw MacOSVMError.invalidStateTransition(
+                    name: claimed.name,
+                    from: instances[claimed.id]?.state ?? .destroyed,
+                    action: "destroy"
+                )
+            }
+            if claimed.profile.securityPolicy.wipeEphemeralDiskOnTeardown {
+                try cloneManager.wipeEphemeralWorkspace(
+                    for: claimed.id,
+                    secureWipe: claimed.profile.securityPolicy.secureWipeOnTeardown
+                )
+            }
+        } catch {
+            // Release the claim (the guest is already down) so destroy can be retried.
+            if lifecycleEpoch[claimed.id] == epoch {
+                var failed = claimed
+                failed.state = .failed
+                failed.ownerPID = nil
+                failed.lastError = error.localizedDescription
+                try? persistRegistry(upserting: failed)
+            }
+            throw error
+        }
+
+        try withLockedRegistry { registry in
+            registry[claimed.id] = nil
+        }
+    }
+
+    /// Refreshes `instances` from the locked registry so decisions never rest on stale records.
+    private func synchronizeWithRegistry() throws {
+        try withLockedRegistry { _ in }
+    }
+
+    /// Admits `candidate` into the authoritative registry as `.starting`, or throws.
+    private static func reserveStart(
+        of candidate: VMInstance,
+        in registry: inout [UUID: VMInstance],
+        limit: Int
+    ) throws {
+        guard let record = registry[candidate.id] else {
+            throw MacOSVMError.vmNotFound(candidate.id.uuidString)
+        }
+        guard !record.state.occupiesHardwareSlot else {
+            if let ownerPID = record.ownerPID, ownerPID != getpid(), isProcessAlive(ownerPID) {
+                throw MacOSVMError.foreignProcessOwner(name: record.name, ownerPID: ownerPID)
+            }
+            throw MacOSVMError.invalidStateTransition(name: record.name, from: record.state, action: "start")
+        }
+        let active = registry.values.filter { $0.state.occupiesHardwareSlot }.count
+        guard active < limit else {
+            throw MacOSVMError.slotLimitReached(active: active, limit: limit)
+        }
+        registry[candidate.id] = candidate
     }
 
     private func bumpEpoch(for id: UUID) -> UInt64 {
@@ -437,19 +529,24 @@ actor MacOSVMManager {
     /// Sweeps any orphaned VM directories left behind by crashes.
     @discardableResult
     func sweepOrphanedWorkspaces() throws -> [URL] {
-        try cloneManager.sweepOrphanedWorkspaces(keeping: Set(instances.keys))
+        try withLockedRegistry { registry in
+            try cloneManager.sweepOrphanedWorkspaces(keeping: Set(registry.keys))
+        }
     }
 
     // MARK: - Persistence
 
-    /// Process-locked read/modify/write persistence so concurrent CLI and GUI `MacOSVMManager`
-    /// instances never clobber each other's VM records or race past the 2-VM slot cap.
+    private func persistRegistry(upserting instance: VMInstance) throws {
+        try withLockedRegistry { registry in
+            registry[instance.id] = instance
+        }
+    }
+
+    /// Runs `body` on the authoritative registry under an exclusive cross-process lock, then saves
+    /// any change. If `body` throws, nothing is saved. Either way `instances` ends up matching the
+    /// registry on disk, so CLI and GUI managers never act on each other's stale records.
     /// Enforces `0o700` directory and `0o600` file permissions.
-    private func persistRegistry(
-        upserting: VMInstance? = nil,
-        removing: UUID? = nil,
-        enforceSlotLimit: Int? = nil
-    ) throws {
+    private func withLockedRegistry<T>(_ body: (inout [UUID: VMInstance]) throws -> T) throws -> T {
         let dir = registryURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: dir,
@@ -471,31 +568,30 @@ actor MacOSVMManager {
             throw MacOSVMError.driverError("Failed to acquire VM registry lock at '\(lockPath)'")
         }
 
-        var merged = Self.loadRegistry(from: registryURL)
-        if let limit = enforceSlotLimit, let candidate = upserting, candidate.state.occupiesHardwareSlot {
-            let existingActiveExcludingSelf = merged.values
-                .filter { $0.id != candidate.id && $0.state.occupiesHardwareSlot }
-                .count
-            guard existingActiveExcludingSelf < limit else {
-                // Keep in-memory state aligned with the authoritative locked registry.
-                instances = merged
-                throw MacOSVMError.slotLimitReached(active: existingActiveExcludingSelf, limit: limit)
-            }
+        isRegistryReadable = false
+        let stored = try Self.loadRegistry(from: registryURL)
+        isRegistryReadable = true
+        var registry = stored
+        // For a VM this process is running, memory can be ahead of a save that failed.
+        for local in instances.values where local.ownerPID == getpid() && local.state.occupiesHardwareSlot {
+            if stored[local.id]?.ownerPID == getpid() { registry[local.id] = local }
         }
-        if let upserting {
-            merged[upserting.id] = upserting
+        let current = registry
+        let result: T
+        do {
+            result = try body(&registry)
+        } catch {
+            instances = current
+            throw error
         }
-        if let removing {
-            merged.removeValue(forKey: removing)
+        if registry != stored {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            try Self.writePrivateFileAtomically(encoder.encode(Array(registry.values)), to: registryURL)
         }
-        // Keep in-memory dictionary synchronized with other processes' records too.
-        instances = merged
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(Array(merged.values))
-        try Self.writePrivateFileAtomically(data, to: registryURL)
+        instances = registry
+        return result
     }
 
     private static func writePrivateFileAtomically(_ data: Data, to destination: URL) throws {
@@ -539,19 +635,24 @@ actor MacOSVMManager {
         }
     }
 
-    private static func loadRegistry(from url: URL) -> [UUID: VMInstance] {
-        guard let data = try? HostSecurityVerifier.readRegularFileSafely(
-            atPath: url.path,
-            maxBytes: 4 * 1024 * 1024
-        ) else {
+    /// Only a missing file counts as an empty registry. Treating an unreadable one as empty would
+    /// forget running VMs and hand out their slots again.
+    private static func loadRegistry(from url: URL) throws -> [UUID: VMInstance] {
+        var info = stat()
+        if lstat(url.path, &info) != 0, errno == ENOENT {
             return [:]
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let list = try? decoder.decode([VMInstance].self, from: data) else {
-            return [:]
+        do {
+            let data = try HostSecurityVerifier.readRegularFileSafely(atPath: url.path, maxBytes: 4 * 1024 * 1024)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let records = try decoder.decode([VMInstance].self, from: data)
+            return Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        } catch {
+            throw MacOSVMError.driverError(
+                "VM registry '\(url.path)' is unreadable (\(error.localizedDescription)). Stop any running VMs, then move the file aside."
+            )
         }
-        return Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
     }
 
     /// Lightweight synchronous snapshot of persisted VM slots for menu-bar status display.
@@ -559,7 +660,10 @@ actor MacOSVMManager {
         registryURL: URL = APFSCloneManager.defaultRootDirectory().appendingPathComponent("registry.json"),
         maxSlots: Int = MacOSVMConstants.maxConcurrentMacOSVMs
     ) -> VMSlotSummary {
-        let loaded = loadRegistry(from: registryURL)
+        guard let loaded = try? loadRegistry(from: registryURL) else {
+            // Unknown must not look free, so report every slot as taken.
+            return VMSlotSummary(activeSlots: maxSlots, maxSlots: maxSlots, totalVMs: maxSlots, runningVMNames: [])
+        }
         let active = loaded.values.filter { $0.state.occupiesHardwareSlot }
         return VMSlotSummary(
             activeSlots: active.count,
