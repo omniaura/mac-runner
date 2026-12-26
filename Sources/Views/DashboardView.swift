@@ -318,6 +318,7 @@ struct RunnerDetailView: View {
             }
             .help("Remove runner")
         }
+        .controlSize(.large)
     }
 
     private var configuration: some View {

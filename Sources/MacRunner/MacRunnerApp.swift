@@ -126,14 +126,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let hostingController = NSHostingController(
-            rootView: SettingsView().environmentObject(runnerManager)
-        )
+        // Toolbar-style tabs, like the standard macOS Settings window.
+        let tabViewController = NSTabViewController()
+        tabViewController.tabStyle = .toolbar
+        tabViewController.addTabViewItem(settingsTab(
+            "General", systemImage: "gearshape", view: GeneralSettingsView()
+        ))
+        tabViewController.addTabViewItem(settingsTab(
+            "GitHub", systemImage: "lock.shield", view: GitHubSettingsView()
+        ))
+        tabViewController.addTabViewItem(settingsTab(
+            "About", systemImage: "info.circle", view: AboutSettingsView()
+        ))
 
-        let window = NSWindow(contentViewController: hostingController)
-        window.title = "Mac Runner Settings"
-        window.styleMask = [.titled, .closable]
-        window.setContentSize(NSSize(width: 400, height: 420))
+        let window = NSWindow(contentViewController: tabViewController)
+        window.styleMask = [.titled, .closable, .resizable]
+        window.toolbarStyle = .preference
+        window.setContentSize(settingsTabContentSize)
+        window.contentMinSize = NSSize(width: settingsTabContentSize.width, height: settingsTabMinHeight)
+        window.contentMaxSize = NSSize(width: settingsTabContentSize.width, height: .greatestFiniteMagnitude)
         window.center()
         window.isReleasedWhenClosed = false
         window.makeKeyAndOrderFront(nil)
@@ -154,6 +165,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func settingsTab<Content: View>(
+        _ label: String, systemImage: String, view: Content
+    ) -> NSTabViewItem {
+        let controller = NSHostingController(rootView: view.environmentObject(runnerManager))
+        // Report only a minimum, so switching tabs keeps the height the user chose.
+        controller.sizingOptions = [.minSize]
+        // The tab controller shows the selected tab's title as the window title.
+        controller.title = label
+        let item = NSTabViewItem(viewController: controller)
+        item.label = label
+        item.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: label)
+        return item
+    }
+
     @objc func handleOpenRunnerLogs(_ notification: Notification) {
         guard let id = notification.object as? UUID,
               let runner = runnerManager.runners.first(where: { $0.id == id }) else { return }
@@ -171,7 +196,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard let manager, let current = manager.runners.first(where: { $0.id == id }) else { return nil }
             return manager.logPath(for: current, source: source)
         }
-        let window = NSWindow(contentViewController: NSHostingController(rootView: LogViewerView(model: model)))
+        let window = NSWindow(contentViewController: NSHostingController(rootView: LogViewerView(model: model).frame(minWidth: 640, minHeight: 360)))
         window.title = "\(runner.name) — Logs"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.setContentSize(NSSize(width: 860, height: 520))
